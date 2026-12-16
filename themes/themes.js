@@ -1,0 +1,481 @@
+/*
+ * 主题模块管理器。
+ *
+ * 每个主题是一个独立模块：themes/theme-<id>.css（颜色变量 + 背景样式），
+ * 需要额外 DOM 的主题（如多彩主题的动态背景层）在注册表里提供 mount / unmount。
+ *
+ * 新增主题：
+ *   1) 新建 themes/theme-<id>.css，用 html[data-theme="<id>"] { --变量... } 定义配色；
+ *   2) 在 index.html <head> 里加一行 <link rel="stylesheet" data-theme-css="<id>" href="themes/theme-<id>.css" disabled>；
+ *   3) 在下面 THEMES 数组里加一项 { id, name, desc }。
+ */
+(function () {
+    'use strict';
+
+    const STORAGE_KEY = 'llama-frontend-theme-v1';
+    const DEFAULT_ID = 'night';
+    const THEME_TRANSITION_MS = 300;
+    // 切换瞬间链接样式表的计算值可能还是旧主题，这里用显式底色做遮罩更可靠。
+    const THEME_BG = {
+        night: '#0B0D14',
+        day: '#EEF2F8',
+        colorful: '#0B0D14',
+        test: '#06040C'
+    };
+    let transitionSeq = 0;
+    let transitionTimer = 0;
+    let themeVeil = null;
+
+    /* ===== 多彩主题：背景层 + 交互式动态（点击涟漪 & 推开光斑） ===== */
+
+    const RIPPLE_COLORS = [
+        'rgba(124, 58, 237, .50)',   // 暗紫
+        'rgba(37, 99, 235, .48)',    // 深钴蓝
+        'rgba(6, 182, 212, .46)',    // 青
+        'rgba(168, 85, 247, .48)',   // 亮紫
+        'rgba(236, 72, 153, .46)'    // 粉
+    ];
+
+    let colorfulPointerHandler = null;
+
+    function prefersReducedMotion() {
+        return typeof window.matchMedia === 'function'
+            && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+
+    function spawnRipple(bg, x, y) {
+        const ripple = document.createElement('div');
+        ripple.className = 'ripple';
+        const size = 260 + Math.random() * 220; // 260~480px
+        ripple.style.width = size + 'px';
+        ripple.style.height = size + 'px';
+        ripple.style.left = x + 'px';
+        ripple.style.top = y + 'px';
+        ripple.style.background = RIPPLE_COLORS[Math.floor(Math.random() * RIPPLE_COLORS.length)];
+        bg.appendChild(ripple);
+        // 动画结束（forwards 停在 100%）后回收，避免 DOM 泄漏
+        ripple.addEventListener('animationend', () => ripple.remove());
+    }
+
+    function shoveBlobs(x, y) {
+        const blobs = Array.from(document.querySelectorAll('.bg .blob'));
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const reach = Math.min(vw, vh) * 0.40; // 影响半径
+        blobs.forEach(blob => {
+            // 用 getBoundingClientRect 取光斑当前中心（含正在进行的漂移动画）
+            const r = blob.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const dx = cx - x;
+            const dy = cy - y;
+            const dist = Math.hypot(dx, dy);
+            if (dist > reach) return; // 太远就不推
+            // 推力：越近越强，方向背离点击点
+            const force = 1 - dist / reach;
+            const pushX = (dx / (dist || 1)) * force * 120;
+            const pushY = (dy / (dist || 1)) * force * 120;
+            // 叠加到动画之上：先加上 shoved 类触发弹性过渡
+            blob.style.transform = `translate3d(${pushX}px, ${pushY}px, 0) scale(1.15)`;
+            blob.classList.add('shoved');
+            // 弹回原位
+            clearTimeout(blob._shoveTimer);
+            blob._shoveTimer = setTimeout(() => {
+                blob.style.transform = '';
+                blob.classList.remove('shoved');
+            }, 60);
+        });
+    }
+
+    function onColorfulPointerDown(event) {
+        const bg = document.querySelector('.bg');
+        if (!bg) return;
+        if (prefersReducedMotion()) return;
+        // 点在最上层内容（输入框/按钮）上也照泛涟漪，增强反馈
+        spawnRipple(bg, event.clientX, event.clientY);
+        shoveBlobs(event.clientX, event.clientY);
+    }
+
+    function mountColorfulBg() {
+        if (!document.body) {
+            document.addEventListener('DOMContentLoaded', () => {
+                if (currentId === 'colorful') mountColorfulBg();
+            }, { once: true });
+            return;
+        }
+        if (!document.querySelector('.bg')) {
+            const bg = document.createElement('div');
+            bg.className = 'bg';
+            bg.setAttribute('aria-hidden', 'true');
+            for (const cls of ['aurora', 'blob b1', 'blob b2', 'blob b3', 'blob b4', 'blob b5', 'blob b6', 'grain']) {
+                const el = document.createElement('div');
+                el.className = cls;
+                bg.appendChild(el);
+            }
+            document.body.insertBefore(bg, document.body.firstChild);
+        }
+        if (!colorfulPointerHandler) {
+            colorfulPointerHandler = onColorfulPointerDown;
+            window.addEventListener('pointerdown', colorfulPointerHandler);
+        }
+    }
+
+    function unmountColorfulBg() {
+        if (colorfulPointerHandler) {
+            window.removeEventListener('pointerdown', colorfulPointerHandler);
+            colorfulPointerHandler = null;
+        }
+        const bg = document.querySelector('.bg');
+        if (bg) bg.remove();
+    }
+
+    /* ===== test 主题：波浪颗粒动态背景（canvas 程序化绘制） =====
+     * 思路：低分辨率画布上逐像素算一个域扭曲的正弦场，场值接近 0 的地方形成
+     * 弯曲的"波浪脊线"；用固定噪声表做颗粒抖动（dither），把脊线画成细密颗粒。
+     * CSS 再放大画布（image-rendering: pixelated），颗粒感更明显且开销很低。 */
+
+    const TEST_BG_SCALE = 0.5;    // 画布像素 / CSS 像素（越小越省，颗粒越粗）
+    const TEST_BG_FPS = 24;
+
+    const testBg = {
+        raf: 0, canvas: null, ctx: null, img: null, w: 0, h: 0,
+        noiseA: null, noiseB: null, sinT: null,
+        /* 三套金属色盘，逐像素按色相场混合：
+         * 靛蓝/蓝紫（冷调点缀）｜紫→品红→粉白（主调）｜青铜→暗金→浅金（暖调点缀） */
+        indBaseR: null, indBaseG: null, indBaseB: null,
+        indDotR: null, indDotG: null, indDotB: null,
+        coolBaseR: null, coolBaseG: null, coolBaseB: null,
+        coolDotR: null, coolDotG: null, coolDotB: null,
+        warmBaseR: null, warmBaseG: null, warmBaseB: null,
+        warmDotR: null, warmDotG: null, warmDotB: null,
+        start: 0, lastDraw: 0, onResize: null, onVis: null, running: false
+    };
+
+    function initTestTables() {
+        if (testBg.sinT) return;
+        const N = 4096;
+        const sinT = new Float32Array(N);
+        for (let i = 0; i < N; i++) sinT[i] = Math.sin((i / N) * Math.PI * 2);
+        testBg.sinT = sinT;
+        const mk = () => new Uint8Array(256);
+        const iBaseR = mk(), iBaseG = mk(), iBaseB = mk();
+        const iDotR = mk(), iDotG = mk(), iDotB = mk();
+        const cBaseR = mk(), cBaseG = mk(), cBaseB = mk();
+        const cDotR = mk(), cDotG = mk(), cDotB = mk();
+        const wBaseR = mk(), wBaseG = mk(), wBaseB = mk();
+        const wDotR = mk(), wDotG = mk(), wDotB = mk();
+        for (let i = 0; i < 256; i++) {
+            const v = i / 255;
+            // ---- 靛蓝盘：深靛 → 蓝紫 → 淡蓝白 ----
+            const gi = Math.pow(v, 1.5);
+            iBaseR[i] = Math.round(4 + 16 * gi);
+            iBaseG[i] = Math.round(5 + 20 * gi);
+            iBaseB[i] = Math.round(13 + 44 * gi);
+            const di = Math.pow(v, 0.85);
+            iDotR[i] = Math.round(52 + 148 * di);
+            iDotG[i] = Math.round(60 + 150 * di);
+            iDotB[i] = Math.round(140 + 112 * di);
+            // ---- 冷色盘：紫 / 品红 / 粉白 ----
+            const gc = Math.pow(v, 1.5);
+            cBaseR[i] = Math.round(5 + 24 * gc);
+            cBaseG[i] = Math.round(3 + 7 * gc);
+            cBaseB[i] = Math.round(10 + 40 * gc);
+            const dc = Math.pow(v, 0.85);
+            cDotR[i] = Math.round(70 + 180 * dc);
+            cDotG[i] = Math.round(26 + 128 * dc * dc);
+            cDotB[i] = Math.round(112 + 104 * dc);
+            // ---- 暖色盘：青铜 / 暗金 / 浅金 ----
+            const gw = Math.pow(v, 1.5);
+            wBaseR[i] = Math.round(6 + 30 * gw);
+            wBaseG[i] = Math.round(4 + 17 * gw);
+            wBaseB[i] = Math.round(6 + 8 * gw);
+            const dw = Math.pow(v, 0.85);
+            wDotR[i] = Math.round(86 + 168 * dw);
+            wDotG[i] = Math.round(46 + 150 * dw);
+            wDotB[i] = Math.round(22 + 118 * dw * dw);
+        }
+        testBg.indBaseR = iBaseR; testBg.indBaseG = iBaseG; testBg.indBaseB = iBaseB;
+        testBg.indDotR = iDotR; testBg.indDotG = iDotG; testBg.indDotB = iDotB;
+        testBg.coolBaseR = cBaseR; testBg.coolBaseG = cBaseG; testBg.coolBaseB = cBaseB;
+        testBg.coolDotR = cDotR; testBg.coolDotG = cDotG; testBg.coolDotB = cDotB;
+        testBg.warmBaseR = wBaseR; testBg.warmBaseG = wBaseG; testBg.warmBaseB = wBaseB;
+        testBg.warmDotR = wDotR; testBg.warmDotG = wDotG; testBg.warmDotB = wDotB;
+    }
+
+    function drawTestFrame(timeSec) {
+        const bg = testBg;
+        if (!bg.ctx || !bg.w || !bg.h) return;
+        const data = bg.img.data;
+        const nA = bg.noiseA, nB = bg.noiseB;
+        const sinT = bg.sinT;
+        const iBR = bg.indBaseR, iBG = bg.indBaseG, iBB = bg.indBaseB;
+        const iDR = bg.indDotR, iDG = bg.indDotG, iDB = bg.indDotB;
+        const cBR = bg.coolBaseR, cBG = bg.coolBaseG, cBB = bg.coolBaseB;
+        const cDR = bg.coolDotR, cDG = bg.coolDotG, cDB = bg.coolDotB;
+        const wBR = bg.warmBaseR, wBG = bg.warmBaseG, wBB = bg.warmBaseB;
+        const wDR = bg.warmDotR, wDG = bg.warmDotG, wDB = bg.warmDotB;
+        const w = bg.w, h = bg.h;
+        const invW = 1 / w, invH = 1 / h;
+        const asp = w / h;
+        const t = timeSec * 0.18;
+        let p = 0;
+        for (let y = 0; y < h; y++) {
+            const v = ((y * invH - 0.5) * 2) * 3.2;
+            for (let x = 0; x < w; x++) {
+                const u = ((x * invW - 0.5) * 2 * asp) * 3.2;
+                // 两个方向的域扭曲，让脊线弯成蜿蜒流线
+                const w1 = sinT[((v * 0.72 + t * 0.7 + 0.4) * 651.9 | 0) & 4095] * 0.6
+                         + sinT[((u * 0.40 - t * 0.45 + 1.1) * 651.9 | 0) & 4095] * 0.4;
+                const w2 = sinT[((u * 0.60 + t * 0.55 + 2.0) * 651.9 | 0) & 4095] * 0.6
+                         + sinT[((v * 0.45 - t * 0.4) * 651.9 | 0) & 4095] * 0.4;
+                // 主方向波 + 两次谐波，f≈0 的地方形成长条蜿蜒的脊线
+                const ph = u * 1.15 + v * 1.65 + w1 * 2.4 + w2 * 1.5;
+                const f = sinT[((ph + 0.6) * 651.9 | 0) & 4095] * 0.62
+                        + sinT[((ph * 2.05 + w1 * 1.5 + 1.3) * 651.9 | 0) & 4095] * 0.26
+                        + sinT[((u * 0.9 - v * 1.4 + w2 * 2.0 + 0.7) * 651.9 | 0) & 4095] * 0.22;
+                let crest = 1 - Math.abs(f) / 1.1;      // 1 = 脊线中心，0 = 谷底
+                if (crest < 0) crest = 0;
+                const c2 = crest * crest;
+                const c4 = c2 * c2;
+                const c8 = c4 * c4;
+                const sharp = c8 * c2;                  // crest^10：细亮脊线
+                const soft = c4;                        // crest^4：脊线两侧的宽颗粒带
+                const glow = c2 * crest;                // crest^3：脊线周围的雾
+                // 低频包络：让脊线有的地方宽而亮、有的地方细而淡
+                const env = 0.5 + 0.5 * sinT[((u * 0.45 + v * 0.35 + w1 * 1.1 + 2.3) * 651.9 | 0) & 4095];
+                let val = sharp * (0.40 + 0.40 * env)
+                        + soft * (0.14 + 0.34 * env)
+                        + glow * 0.10;
+                // 沿脊线的金属高光带：细密的明暗交替，像拉丝金属的反光
+                const sheen = 0.84 + 0.16 * sinT[((ph * 4.2 + w1 * 2.2 + t * 0.6) * 651.9 | 0) & 4095];
+                val *= sheen;
+                if (val > 1) val = 1;
+                // 色相场：冷（紫/品红）为主，暖（青铜/暗金）成片穿插，另有少量靛蓝区
+                let hf = 0.5 + 0.5 * sinT[((u * 0.75 - v * 0.55 + w2 * 1.1 + t * 0.30 + 0.4) * 651.9 | 0) & 4095];
+                hf = hf * 0.66 + 0.34 * (0.5 + 0.5 * sinT[((u * 1.55 + v * 1.15 - w1 * 0.9 - t * 0.22 + 2.2) * 651.9 | 0) & 4095]);
+                let tWarm = (hf - 0.60) / 0.26;         // >0.60 渐变到暖色，>0.86 全暖
+                if (tWarm < 0) tWarm = 0; else if (tWarm > 1) tWarm = 1;
+                let tInd = (0.26 - hf) / 0.26;          // <0.26 渐变到靛蓝，<0 全冷色
+                if (tInd < 0) tInd = 0; else if (tInd > 1) tInd = 1;
+                const tCool = 1 - tWarm - tInd;
+                const idx = (val * 255) | 0;
+                // 颗粒密度：随 val 增大，同时叠加第二层随机让颗粒疏密不均
+                const density = val * val * (0.5 + 0.85 * nB[p]) * 1.2;
+                const o = p << 2;
+                if (nA[p] < density) {
+                    // 每颗颗粒亮度略有抖动，形成"闪砂 / 金属反光"感
+                    let k = 0.58 + 0.46 * nB[p];
+                    // 少量高光颗粒：脊线亮处的镜面闪点
+                    if (nB[p] > 0.94 && val > 0.45) k = 1.3;
+                    const dr = (cDR[idx] * tCool + wDR[idx] * tWarm + iDR[idx] * tInd) * k;
+                    const dg = (cDG[idx] * tCool + wDG[idx] * tWarm + iDG[idx] * tInd) * k;
+                    const db = (cDB[idx] * tCool + wDB[idx] * tWarm + iDB[idx] * tInd) * k;
+                    data[o] = dr > 255 ? 255 : dr;
+                    data[o + 1] = dg > 255 ? 255 : dg;
+                    data[o + 2] = db > 255 ? 255 : db;
+                } else {
+                    const br = cBR[idx] * tCool + wBR[idx] * tWarm + iBR[idx] * tInd;
+                    const bgc = cBG[idx] * tCool + wBG[idx] * tWarm + iBG[idx] * tInd;
+                    const bb = cBB[idx] * tCool + wBB[idx] * tWarm + iBB[idx] * tInd;
+                    data[o] = br;
+                    data[o + 1] = bgc;
+                    data[o + 2] = bb;
+                }
+                data[o + 3] = 255;
+                p++;
+            }
+        }
+        bg.ctx.putImageData(bg.img, 0, 0);
+    }
+
+    function testBgLoop(ts) {
+        if (!testBg.running) return;
+        testBg.raf = requestAnimationFrame(testBgLoop);
+        if (!testBg.start) testBg.start = ts;
+        if (ts - testBg.lastDraw < 1000 / TEST_BG_FPS - 1) return;
+        testBg.lastDraw = ts;
+        drawTestFrame((ts - testBg.start) / 1000);
+    }
+
+    function mountTestBg() {
+        if (!document.body) {
+            document.addEventListener('DOMContentLoaded', () => {
+                if (currentId === 'test') mountTestBg();
+            }, { once: true });
+            return;
+        }
+        initTestTables();
+        if (!document.querySelector('.bg-test')) {
+            const wrap = document.createElement('div');
+            wrap.className = 'bg-test';
+            wrap.setAttribute('aria-hidden', 'true');
+            const canvas = document.createElement('canvas');
+            wrap.appendChild(canvas);
+            document.body.insertBefore(wrap, document.body.firstChild);
+            testBg.canvas = canvas;
+            testBg.ctx = canvas.getContext('2d');
+        }
+        const resize = () => {
+            const cssW = window.innerWidth || 1280;
+            const cssH = window.innerHeight || 800;
+            const w = Math.max(120, Math.round(cssW * TEST_BG_SCALE));
+            const h = Math.max(80, Math.round(cssH * TEST_BG_SCALE));
+            if (w === testBg.w && h === testBg.h) return;
+            testBg.w = w; testBg.h = h;
+            testBg.canvas.width = w; testBg.canvas.height = h;
+            testBg.img = testBg.ctx.createImageData(w, h);
+            testBg.noiseA = new Float32Array(w * h);
+            testBg.noiseB = new Float32Array(w * h);
+            for (let i = 0; i < w * h; i++) {
+                testBg.noiseA[i] = Math.random();
+                testBg.noiseB[i] = Math.random();
+            }
+            drawTestFrame(testBg.start ? (performance.now() - testBg.start) / 1000 : 0);
+        };
+        testBg.onResize = resize;
+        window.addEventListener('resize', resize);
+        resize();
+        // 标签页隐藏时暂停绘制
+        testBg.onVis = () => {
+            if (document.hidden) {
+                testBg.running = false;
+                cancelAnimationFrame(testBg.raf);
+            } else if (document.querySelector('.bg-test') && !prefersReducedMotion()) {
+                testBg.running = true;
+                testBg.lastDraw = 0;
+                testBg.raf = requestAnimationFrame(testBgLoop);
+            }
+        };
+        document.addEventListener('visibilitychange', testBg.onVis);
+        if (prefersReducedMotion()) {
+            drawTestFrame(0);
+        } else if (!testBg.running) {
+            testBg.running = true;
+            testBg.start = 0;
+            testBg.lastDraw = 0;
+            testBg.raf = requestAnimationFrame(testBgLoop);
+        }
+    }
+
+    function unmountTestBg() {
+        testBg.running = false;
+        cancelAnimationFrame(testBg.raf);
+        if (testBg.onResize) { window.removeEventListener('resize', testBg.onResize); testBg.onResize = null; }
+        if (testBg.onVis) { document.removeEventListener('visibilitychange', testBg.onVis); testBg.onVis = null; }
+        const wrap = document.querySelector('.bg-test');
+        if (wrap) wrap.remove();
+        testBg.canvas = null; testBg.ctx = null; testBg.img = null;
+        testBg.noiseA = null; testBg.noiseB = null;
+        testBg.w = 0; testBg.h = 0;
+    }
+
+    const THEMES = [
+        { id: 'night', name: '黑夜', desc: '深色静态背景 · 默认 · 低开销' },
+        { id: 'day', name: '日间', desc: '浅色界面 · 静态背景' },
+        { id: 'colorful', name: '多彩', desc: '动态流光背景 · 较耗性能', mount: mountColorfulBg, unmount: unmountColorfulBg },
+        { id: 'test', name: 'test', desc: '波浪颗粒动态背景 · 实验主题', mount: mountTestBg, unmount: unmountTestBg }
+    ];
+
+    let currentId = null;
+
+    /* ===== 切换过渡：不透明遮罩盖住背景层的瞬间替换，再淡出露出新背景 ===== */
+
+    function resetThemeVeil() {
+        if (transitionTimer) {
+            clearTimeout(transitionTimer);
+            transitionTimer = 0;
+        }
+        if (themeVeil && themeVeil.parentNode) themeVeil.remove();
+        themeVeil = null;
+    }
+
+    function endThemeTransition() {
+        resetThemeVeil();
+        document.documentElement.classList.remove('theme-transitioning');
+    }
+
+    function reveal(color) {
+        if (prefersReducedMotion() || !document.body) return;
+        resetThemeVeil();
+        const token = ++transitionSeq;
+        const rootStyle = getComputedStyle(document.documentElement);
+        const bg = color || rootStyle.getPropertyValue('--bg-page').trim() || '#0B0D14';
+        document.documentElement.classList.add('theme-transitioning');
+
+        const veil = document.createElement('div');
+        veil.className = 'theme-veil';
+        veil.setAttribute('aria-hidden', 'true');
+        veil.style.background = bg;
+        veil.style.opacity = '1';
+        document.body.appendChild(veil);
+        themeVeil = veil;
+
+        // 先以不透明状态覆盖旧的背景层，下一帧再淡出露出新背景。
+        void veil.offsetWidth;
+        requestAnimationFrame(() => {
+            if (token !== transitionSeq || !themeVeil) return;
+            themeVeil.style.opacity = '0';
+        });
+        transitionTimer = setTimeout(() => {
+            if (token === transitionSeq) endThemeTransition();
+        }, THEME_TRANSITION_MS + 60);
+    }
+
+    function find(id) {
+        return THEMES.find(t => t.id === id) || THEMES.find(t => t.id === DEFAULT_ID);
+    }
+
+    function apply(id, options) {
+        const theme = find(id);
+        const prev = currentId ? find(currentId) : null;
+        const animate = !(options && options.animate === false)
+            && !!prev && prev.id !== theme.id
+            && !prefersReducedMotion();
+
+        // 必须在变量切换之前加上过渡类，否则 UI 颜色会直接跳到终值。
+        if (animate) document.documentElement.classList.add('theme-transitioning');
+
+        if (prev && prev.id !== theme.id && typeof prev.unmount === 'function') {
+            try { prev.unmount(); } catch (error) { console.warn('[Theme] unmount failed:', error); }
+        }
+
+        document.documentElement.setAttribute('data-theme', theme.id);
+        for (const link of document.querySelectorAll('link[data-theme-css]')) {
+            link.disabled = link.getAttribute('data-theme-css') !== theme.id;
+        }
+        currentId = theme.id;
+        if (typeof theme.mount === 'function') {
+            try { theme.mount(); } catch (error) { console.warn('[Theme] mount failed:', error); }
+        }
+
+        if (animate) {
+            const bg = THEME_BG[theme.id]
+                || getComputedStyle(document.documentElement).getPropertyValue('--bg-page').trim();
+            reveal(bg);
+        }
+
+        if (!options || options.persist !== false) {
+            try { localStorage.setItem(STORAGE_KEY, theme.id); } catch { }
+        }
+        document.dispatchEvent(new CustomEvent('llama-theme-change', { detail: { id: theme.id, theme } }));
+        return theme;
+    }
+
+    function init() {
+        let saved = null;
+        try { saved = localStorage.getItem(STORAGE_KEY); } catch { }
+        const theme = find(saved || DEFAULT_ID);
+        apply(theme.id, { persist: false });
+    }
+
+    window.LlamaThemes = {
+        list: () => THEMES.map(t => ({ id: t.id, name: t.name, desc: t.desc })),
+        current: () => currentId,
+        apply,
+        reveal,
+        bgColor: () => THEME_BG[currentId] || getComputedStyle(document.documentElement).getPropertyValue('--bg-page').trim(),
+        init
+    };
+
+    init();
+})();

@@ -1,0 +1,139 @@
+/* 主题：test（实验主题）
+ * 波浪颗粒动态背景：近黑底上的紫/品红波浪脊线，脊线由细密颗粒组成（canvas 绘制）。
+ * 背景 DOM（.bg-test > canvas）由 themes/themes.js 在切换到本主题时创建、切走时移除。
+ * 以后新想法先在本主题上试验，稳定后再决定是否合并到其它主题。 */
+html[data-theme="test"] {
+  color-scheme: dark;
+
+  --bg-page: #06040C;
+  --glass: rgba(9, 7, 15, .86);
+  --glass-highlight: rgba(255, 255, 255, .06);
+  --panel-blur: blur(22px) saturate(120%);
+
+  --w-05: rgba(255, 255, 255, .05);
+  --w-06: rgba(255, 255, 255, .06);
+  --w-07: rgba(255, 255, 255, .07);
+  --w-08: rgba(255, 255, 255, .08);
+  --w-09: rgba(255, 255, 255, .09);
+  --w-10: rgba(255, 255, 255, .10);
+  --w-11: rgba(255, 255, 255, .11);
+  --w-12: rgba(255, 255, 255, .12);
+  --w-13: rgba(255, 255, 255, .13);
+  --w-14: rgba(255, 255, 255, .14);
+  --w-30: rgba(255, 255, 255, .30);
+  --w-45: rgba(255, 255, 255, .45);
+
+  --k-04: rgba(0, 0, 0, .4);
+  --k-12: rgba(0, 0, 0, .12);
+  --k-25: rgba(0, 0, 0, .25);
+  --k-35: rgba(0, 0, 0, .35);
+
+  --menu-bg: #14101C;
+  --input-bg: #0B0812;
+  --option-bg: #110D18;
+  --gutter-bg: #0E0A15;
+
+  --text-1: #F3F0F7;
+  --text-2: #E6E1EC;
+  --text-3: #C9C2D4;
+  --text-4: #BAB2C7;
+  --text-code: #D8D2E2;
+  --text-del: #B5A3A3;
+  --stop-text: #FEE2E2;
+
+  --muted-1: #9E96AC;
+  --muted-2: #8F87A0;
+  --muted-3: #6F6780;
+  --muted-4: #57506A;
+
+  --accent-1: #C084FC;
+  --accent-2: #E9D5FF;
+  --accent-3: #D8B4FE;
+  --accent-4: #F5F0FF;
+
+  --indigo-18: rgba(168, 85, 247, .18);
+  --indigo-22: rgba(168, 85, 247, .22);
+  --indigo-25: rgba(168, 85, 247, .25);
+  --indigo-32: rgba(168, 85, 247, .32);
+  --indigo-35: rgba(168, 85, 247, .35);
+  --indigo-46: rgba(168, 85, 247, .46);
+  --indigo-line: rgba(216, 180, 254, .65);
+  --indigo-line-strong: rgba(216, 180, 254, .7);
+  --indigo-line-soft: rgba(216, 180, 254, .25);
+  --indigo-resizer: rgba(216, 180, 254, .35);
+  --focus-ring: rgba(192, 132, 252, .55);
+  --stop-bg: rgba(239, 68, 68, .30);
+
+  --diff-add-bg: rgba(74, 222, 128, .13);
+  --diff-add-bar: rgba(74, 222, 128, .65);
+  --diff-del-bg: rgba(248, 113, 113, .13);
+  --diff-del-bar: rgba(248, 113, 113, .6);
+}
+
+html[data-theme="test"] body {
+  background-color: #06040C;
+}
+
+/* 波浪颗粒背景层：canvas 低分辨率绘制 + CSS 放大，得到像素颗粒质感 */
+.bg-test {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: #06040C;
+}
+.bg-test canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+/* 四周压暗的暗角，让视线集中在中间 */
+.bg-test::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 78% 72% at 50% 48%, transparent 52%, rgba(3, 1, 8, .55) 100%);
+}
+
+/* ============ 可读性加固（仅 test 主题） ============ */
+
+/* 1) 对话气泡：略加深的暗色毛玻璃（保留一点透光，背景色块被虚化成柔和雾面） */
+html[data-theme="test"] .msg .body {
+  background: rgba(16, 18, 30, .56);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border-color: rgba(255, 255, 255, .09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05), 0 6px 20px rgba(0, 0, 0, .22);
+}
+/* 用户气泡：紫调略加深 + 毛玻璃 */
+html[data-theme="test"] .msg.user .body {
+  background: rgba(99, 88, 196, .36);
+  border-color: rgba(216, 180, 254, .28);
+}
+
+/* 2) 正文文字暗影护盾：极微弱，只为把字从颗粒背景里"托"出来 */
+html[data-theme="test"] .msg .body,
+html[data-theme="test"] .msg .role {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .45), 0 0 8px rgba(0, 0, 0, .25);
+}
+
+/* 3) 底部输入框：压实底板，占位符与输入文字分离对比 */
+html[data-theme="test"] .prompt-box {
+  background: rgba(12, 15, 26, .88);
+  backdrop-filter: blur(24px) saturate(120%);
+  -webkit-backdrop-filter: blur(24px) saturate(120%);
+  border-color: rgba(255, 255, 255, .10);
+}
+html[data-theme="test"] .prompt-box textarea,
+html[data-theme="test"] .prompt-box input {
+  color: #FFFFFF;
+  caret-color: #FFFFFF;
+}
+html[data-theme="test"] .prompt-box textarea::placeholder,
+html[data-theme="test"] .prompt-box input::placeholder {
+  color: #94A3B8;
+  opacity: 1;
+}

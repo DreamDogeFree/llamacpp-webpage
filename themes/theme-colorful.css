@@ -1,0 +1,213 @@
+/* 主题：多彩（原版流光背景）
+ * 动态 aurora + 四个漂移色块 + 噪点，效果最好但持续占用 GPU，按需启用。
+ * .bg DOM 由 themes/themes.js 在切换到本主题时创建、切走时移除。 */
+html[data-theme="colorful"] {
+  color-scheme: dark;
+
+  --bg-page: #0B0D14;
+  --glass: rgba(15, 18, 28, .65);
+  --glass-highlight: rgba(255, 255, 255, .06);
+  --panel-blur: blur(20px) saturate(160%);
+
+  --w-05: rgba(255, 255, 255, .05);
+  --w-06: rgba(255, 255, 255, .06);
+  --w-07: rgba(255, 255, 255, .07);
+  --w-08: rgba(255, 255, 255, .08);
+  --w-09: rgba(255, 255, 255, .09);
+  --w-10: rgba(255, 255, 255, .10);
+  --w-11: rgba(255, 255, 255, .11);
+  --w-12: rgba(255, 255, 255, .12);
+  --w-13: rgba(255, 255, 255, .13);
+  --w-14: rgba(255, 255, 255, .14);
+  --w-30: rgba(255, 255, 255, .30);
+  --w-45: rgba(255, 255, 255, .45);
+
+  --k-04: rgba(0, 0, 0, .4);
+  --k-12: rgba(0, 0, 0, .12);
+  --k-25: rgba(0, 0, 0, .25);
+  --k-35: rgba(0, 0, 0, .35);
+
+  --menu-bg: #1A1E2A;
+  --input-bg: #11141D;
+  --option-bg: #151822;
+  --gutter-bg: #12151F;
+
+  --text-1: #F3F4F6;
+  --text-2: #E5E7EB;
+  --text-3: #C7CBD5;
+  --text-4: #B8BDC9;
+  --text-code: #D5D9E2;
+  --text-del: #B5A3A3;
+  --stop-text: #FEE2E2;
+
+  --muted-1: #9CA3AF;
+  --muted-2: #8E95A5;
+  --muted-3: #6E7583;
+  --muted-4: #565D6E;
+
+  --accent-1: #7C9CF5;
+  --accent-2: #C7D2FE;
+  --accent-3: #A5B4FC;
+  --accent-4: #EEF2FF;
+
+  --indigo-18: rgba(99, 102, 241, .18);
+  --indigo-22: rgba(99, 102, 241, .22);
+  --indigo-25: rgba(99, 102, 241, .25);
+  --indigo-32: rgba(99, 102, 241, .32);
+  --indigo-35: rgba(99, 102, 241, .35);
+  --indigo-46: rgba(99, 102, 241, .46);
+  --indigo-line: rgba(165, 180, 252, .65);
+  --indigo-line-strong: rgba(165, 180, 252, .7);
+  --indigo-line-soft: rgba(165, 180, 252, .25);
+  --indigo-resizer: rgba(165, 180, 252, .35);
+  --focus-ring: rgba(120, 140, 255, .55);
+  --stop-bg: rgba(239, 68, 68, .30);
+
+  --diff-add-bg: rgba(74, 222, 128, .13);
+  --diff-add-bar: rgba(74, 222, 128, .65);
+  --diff-del-bg: rgba(248, 113, 113, .13);
+  --diff-del-bar: rgba(248, 113, 113, .6);
+}
+
+/* ================================================================
+   背景层：会动的彩色光源（aurora + blob + grain）
+   fixed 铺满、不挡鼠标、光斑漂出去也不撑滚动条
+================================================================ */
+.bg {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+  /* 底色：多层径向渐变打底，保证任何角落都有色彩，不再是"稀薄水墨" */
+  background:
+    radial-gradient(1100px 700px at 12% 18%, rgba(124, 58, 237, .30), transparent 60%),
+    radial-gradient(1000px 700px at 88% 30%, rgba(37, 99, 235, .28), transparent 60%),
+    radial-gradient(1100px 800px at 55% 95%, rgba(6, 182, 212, .22), transparent 62%),
+    linear-gradient(140deg, #0d1020 0%, #10142a 45%, #0b0d14 100%);
+}
+/* 大块锥形渐变，绕中心匀速自转 → 不同颜色依次扫过屏幕 */
+.aurora {
+  position: absolute;
+  width: 150vw; height: 150vw;
+  left: -25vw; top: -25vw;
+  background: conic-gradient(
+    from 0deg at 50% 50%,
+    #2563eb, #7c3aed, #06b6d4, #ec4899,
+    #6366f1, #0ea5e9, #2563eb
+  );
+  filter: blur(70px) saturate(150%);
+  opacity: .46;
+  animation: aurora-spin 32s linear infinite;
+  will-change: transform;
+}
+@keyframes aurora-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* 六个大圆色块：blur(80px) 把圆抹成一团光晕，叠出浓郁的流动色彩 */
+.blob {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(80px);
+  will-change: transform;
+}
+.blob.b1 {
+  width: 680px; height: 680px;
+  left: 2%; top: 6%;
+  background: rgba(124, 58, 237, .56);          /* 暗紫 · 左上弥散光晕 */
+  animation: drift1 16s ease-in-out infinite;
+}
+.blob.b2 {
+  width: 620px; height: 620px;
+  right: 0%; top: 46%;
+  background: rgba(37, 99, 235, .52);           /* 深钴蓝 · 右侧弥散光晕 */
+  animation: drift2 20s ease-in-out infinite -5s;
+}
+.blob.b3 {
+  width: 640px; height: 640px;
+  left: 40%; top: 38%;
+  background: rgba(6, 182, 212, .44);           /* 青 · 中部弥散 */
+  animation: drift3 18s ease-in-out infinite -9s;
+}
+.blob.b4 {
+  width: 540px; height: 540px;
+  left: 24%; top: 66%;
+  background: rgba(168, 85, 247, .52);          /* 亮紫 · 底部光晕 */
+  animation: drift4 22s ease-in-out infinite -13s;
+}
+.blob.b5 {
+  width: 560px; height: 560px;
+  right: 14%; top: 0%;
+  background: rgba(236, 72, 153, .40);          /* 粉 · 右上角光晕 */
+  animation: drift5 19s ease-in-out infinite -7s;
+}
+.blob.b6 {
+  width: 620px; height: 620px;
+  left: 6%; top: 52%;
+  background: rgba(99, 102, 241, .50);          /* 靛蓝 · 左下光晕 */
+  animation: drift6 21s ease-in-out infinite -11s;
+}
+@keyframes drift1 {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  50%  { transform: translate3d(18vw, 12vh, 0) scale(1.25); }
+  100% { transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes drift2 {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  50%  { transform: translate3d(-16vw, -14vh, 0) scale(1.3); }
+  100% { transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes drift3 {
+  0%   { transform: translate3d(0, 0, 0) scale(1.1); }
+  50%  { transform: translate3d(-12vw, 10vh, 0) scale(.85); }
+  100% { transform: translate3d(0, 0, 0) scale(1.1); }
+}
+@keyframes drift4 {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  50%  { transform: translate3d(14vw, -16vh, 0) scale(1.35); }
+  100% { transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes drift5 {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  50%  { transform: translate3d(-10vw, 14vh, 0) scale(1.28); }
+  100% { transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes drift6 {
+  0%   { transform: translate3d(0, 0, 0) scale(1.05); }
+  50%  { transform: translate3d(12vw, -10vh, 0) scale(.88); }
+  100% { transform: translate3d(0, 0, 0) scale(1.05); }
+}
+
+/* 细颗粒噪点：overlay 混合，磨砂亚克力感 */
+.grain {
+  position: absolute;
+  inset: 0;
+  mix-blend-mode: overlay;
+  opacity: .4;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+}
+
+/* ============ 交互式动态（源自 gemini_flow2.html 方案二） ============ */
+/* 点击处临时生成的光斑：大模糊、淡入淡出、用完即销毁 */
+.ripple {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(70px);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation: ripple-pop 1.3s ease-out forwards;
+}
+@keyframes ripple-pop {
+  0%   { opacity: 0;   transform: translate(-50%, -50%) scale(.15); }
+  18%  { opacity: .85; }
+  100% { opacity: 0;   transform: translate(-50%, -50%) scale(1.6); }
+}
+/* 被推开的既有光斑：弹性位移后弹回（由 JS 注入 inline transform） */
+.blob.shoved { transition: transform .9s cubic-bezier(.34, 1.56, .64, 1); }
+
+/* 尊重"减弱动态效果" */
+@media (prefers-reduced-motion: reduce) {
+  .aurora, .blob { animation: none; }
+}

@@ -1,0 +1,107 @@
+/* 主题：日间
+ * 浅色界面 + 静态淡色背景，无动画。 */
+html[data-theme="day"] {
+  color-scheme: light;
+
+  --bg-page: #EEF2F8;
+  --glass: rgba(255, 255, 255, .80);
+  --glass-highlight: rgba(255, 255, 255, .95);
+  --panel-blur: none;
+
+  /* 深色叠加层（浅色主题下的边框 / hover / 分隔线） */
+  --w-05: rgba(15, 23, 42, .035);
+  --w-06: rgba(15, 23, 42, .05);
+  --w-07: rgba(15, 23, 42, .06);
+  --w-08: rgba(15, 23, 42, .075);
+  --w-09: rgba(15, 23, 42, .09);
+  --w-10: rgba(15, 23, 42, .085);
+  --w-11: rgba(15, 23, 42, .10);
+  --w-12: rgba(15, 23, 42, .11);
+  --w-13: rgba(15, 23, 42, .13);
+  --w-14: rgba(15, 23, 42, .11);
+  --w-30: rgba(15, 23, 42, .22);
+  --w-45: rgba(15, 23, 42, .38);
+
+  --k-04: rgba(15, 23, 42, .18);
+  --k-12: rgba(15, 23, 42, .06);
+  --k-25: rgba(15, 23, 42, .10);
+  --k-35: rgba(15, 23, 42, .10);
+
+  --menu-bg: #FFFFFF;
+  --input-bg: #FFFFFF;
+  --option-bg: #FFFFFF;
+  --gutter-bg: #F3F5FA;
+
+  --text-1: #1B2230;
+  --text-2: #2A3242;
+  --text-3: #39445A;
+  --text-4: #46516A;
+  --text-code: #24292F;
+  --text-del: #8A5A5A;
+  --stop-text: #B91C1C;
+
+  --muted-1: #667085;
+  --muted-2: #6B7689;
+  --muted-3: #7E889B;
+  --muted-4: #98A2B3;
+
+  --accent-1: #4C63E8;
+  --accent-2: #3F51D6;
+  --accent-3: #3F51D6;
+  --accent-4: #FFFFFF;
+
+  --indigo-18: rgba(79, 94, 232, .12);
+  --indigo-22: rgba(79, 94, 232, .14);
+  --indigo-25: rgba(79, 94, 232, .16);
+  --indigo-32: #4F5EE8;
+  --indigo-35: rgba(79, 94, 232, .22);
+  --indigo-46: #3F4ED8;
+  --indigo-line: rgba(79, 94, 232, .5);
+  --indigo-line-strong: rgba(79, 94, 232, .55);
+  --indigo-line-soft: rgba(79, 94, 232, .28);
+  --indigo-resizer: rgba(79, 94, 232, .3);
+  --focus-ring: rgba(79, 94, 232, .45);
+  --stop-bg: rgba(220, 38, 38, .14);
+
+  --diff-add-bg: rgba(22, 163, 74, .14);
+  --diff-add-bar: rgba(22, 163, 74, .6);
+  --diff-del-bg: rgba(220, 38, 38, .12);
+  --diff-del-bar: rgba(220, 38, 38, .55);
+
+  /* 右侧边栏机械标签：日间模式下激活项保持最亮前景，未激活键帽压暗下沉 */
+  --side-panel-bg: linear-gradient(180deg, #FFFFFF, #F7F9FD);
+  --side-panel-line: rgba(15, 23, 42, .10);
+  --mech-track-bg: rgba(15, 23, 42, .09);
+  --mech-track-shadow: rgba(15, 23, 42, .16);
+  --mech-key-bg: linear-gradient(180deg, #ECEFF5, #DDE3ED);
+  --mech-key-edge: #C6CEDA;
+  --mech-key-shadow: rgba(15, 23, 42, .22);
+  --mech-key-highlight: rgba(255, 255, 255, .85);
+  --mech-key-inset: rgba(255, 255, 255, .70);
+  --mech-key-text: #5A657A;
+  --mech-key-text-hover: #2A3242;
+  --mech-active-highlight: rgba(255, 255, 255, .95);
+  --mech-panel-glow: rgba(15, 23, 42, .05);
+
+  /* 日间代码高亮：白底高对比 */
+  --code-keyword: #6D28D9;
+  --code-string: #15803D;
+  --code-comment: #6B7280;
+  --code-number: #B45309;
+  --code-function: #1D4ED8;
+  --code-class: #A16207;
+  --code-operator: #0E7490;
+  --code-punctuation: #475569;
+  --code-tag: #BE123C;
+  --code-attr: #A16207;
+  --code-property: #1D4ED8;
+  --code-regex: #0F766E;
+}
+
+html[data-theme="day"] body {
+  background-color: #EEF2F8;
+  background-image:
+    radial-gradient(900px 620px at 14% 8%, rgba(147, 180, 255, .38), transparent 62%),
+    radial-gradient(820px 560px at 90% 85%, rgba(196, 181, 253, .32), transparent 62%);
+  background-attachment: fixed;
+}

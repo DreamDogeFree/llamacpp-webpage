@@ -1,0 +1,81 @@
+/* 主题：黑夜（默认）
+ * 深色静态背景：无动画、无大面积 blur 滤镜，开销最低。
+ * 所有变量由 index.html 的样式通过 var(--xxx) 引用。 */
+html[data-theme="night"] {
+  color-scheme: dark;
+
+  --bg-page: #0B0D14;
+  --glass: rgba(15, 18, 28, .80);
+  --glass-highlight: rgba(255, 255, 255, .06);
+  --panel-blur: none;
+
+  /* 白色叠加层（暗色主题下的边框 / hover / 分隔线） */
+  --w-05: rgba(255, 255, 255, .05);
+  --w-06: rgba(255, 255, 255, .06);
+  --w-07: rgba(255, 255, 255, .07);
+  --w-08: rgba(255, 255, 255, .08);
+  --w-09: rgba(255, 255, 255, .09);
+  --w-10: rgba(255, 255, 255, .10);
+  --w-11: rgba(255, 255, 255, .11);
+  --w-12: rgba(255, 255, 255, .12);
+  --w-13: rgba(255, 255, 255, .13);
+  --w-14: rgba(255, 255, 255, .14);
+  --w-30: rgba(255, 255, 255, .30);
+  --w-45: rgba(255, 255, 255, .45);
+
+  /* 黑色叠加层（滚动条轨道 / 阴影） */
+  --k-04: rgba(0, 0, 0, .4);
+  --k-12: rgba(0, 0, 0, .12);
+  --k-25: rgba(0, 0, 0, .25);
+  --k-35: rgba(0, 0, 0, .35);
+
+  --menu-bg: #1A1E2A;
+  --input-bg: #11141D;
+  --option-bg: #151822;
+  --gutter-bg: #12151F;
+
+  --text-1: #F3F4F6;
+  --text-2: #E5E7EB;
+  --text-3: #C7CBD5;
+  --text-4: #B8BDC9;
+  --text-code: #D5D9E2;
+  --text-del: #B5A3A3;
+  --stop-text: #FEE2E2;
+
+  --muted-1: #9CA3AF;
+  --muted-2: #8E95A5;
+  --muted-3: #6E7583;
+  --muted-4: #565D6E;
+
+  --accent-1: #7C9CF5;
+  --accent-2: #C7D2FE;
+  --accent-3: #A5B4FC;
+  --accent-4: #EEF2FF;
+
+  --indigo-18: rgba(99, 102, 241, .18);
+  --indigo-22: rgba(99, 102, 241, .22);
+  --indigo-25: rgba(99, 102, 241, .25);
+  --indigo-32: rgba(99, 102, 241, .32);
+  --indigo-35: rgba(99, 102, 241, .35);
+  --indigo-46: rgba(99, 102, 241, .46);
+  --indigo-line: rgba(165, 180, 252, .65);
+  --indigo-line-strong: rgba(165, 180, 252, .7);
+  --indigo-line-soft: rgba(165, 180, 252, .25);
+  --indigo-resizer: rgba(165, 180, 252, .35);
+  --focus-ring: rgba(120, 140, 255, .55);
+  --stop-bg: rgba(239, 68, 68, .30);
+
+  --diff-add-bg: rgba(74, 222, 128, .13);
+  --diff-add-bar: rgba(74, 222, 128, .65);
+  --diff-del-bg: rgba(248, 113, 113, .13);
+  --diff-del-bar: rgba(248, 113, 113, .6);
+}
+
+/* 静态背景：两团很淡的冷色光晕，不移动、不重绘 */
+html[data-theme="night"] body {
+  background-color: #0B0D14;
+  background-image:
+    radial-gradient(900px 620px at 16% 10%, rgba(56, 70, 130, .30), transparent 62%),
+    radial-gradient(820px 560px at 88% 82%, rgba(76, 49, 130, .22), transparent 62%);
+  background-attachment: fixed;
+}
