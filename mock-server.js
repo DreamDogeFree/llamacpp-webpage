@@ -1,10 +1,13 @@
 'use strict';
 
 /*
- * 阶段 B：mock 后端。
- * 目标：严格模拟 LlamaTools (8090) 对前端暴露的 /v1 契约，先让前端空壳跑通。
+ * 阶段 B：前端网关 + mock 后端。
+ * 默认（UPSTREAM=real）：静态页面与文件接口仍由 8091 提供，/v1/* 流式代理到 LlamaTools 8090。
+ * mock 模式（UPSTREAM=mock）：/v1/* 使用本地假回答与 /mock 场景，便于离线测试 UI。
  *
- * 启动：node mock-server.js
+ * 启动：
+ *   node mock-server.js                 # 默认 real
+ *   UPSTREAM=mock node mock-server.js   # mock 模式
  * 地址：http://127.0.0.1:8091/
  *
  * 场景触发：把下面任意指令放在用户消息开头（大小写不敏感）：
@@ -33,9 +36,12 @@ const { execFile } = require('node:child_process');
 // 复用 LlamaTools 目录里已经装好的 express，避免在本目录重复安装依赖。
 const requireFromLlamaTools = createRequire('D:/llama-b12977/LlamaTools/package.json');
 const express = requireFromLlamaTools('express');
+const { createProxyMiddleware, fixRequestBody } = requireFromLlamaTools('http-proxy-middleware');
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 8091;
+const UPSTREAM = String(process.env.UPSTREAM || 'real').toLowerCase() === 'mock' ? 'mock' : 'real';
+const LLAMA_TOOLS_API = process.env.LLAMA_TOOLS_API || 'http://127.0.0.1:8090';
 const KEEPALIVE_MS = 1500;
 const CHUNK_SIZE = 5;
 const CHUNK_DELAY_MS = 45;
@@ -50,8 +56,6 @@ app.use((req, res, next) => {
     if (req.method === 'OPTIONS') return res.status(204).end();
     next();
 });
-
-app.use(express.json({ limit: '10mb' }));
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -196,15 +200,44 @@ function jsonCompletion(model, content, reasoningContent) {
 
 app.get('/health', (req, res) => {
     res.json({
-        name: 'LlamaTools Mock',
+        name: 'LlamaTools Frontend Gateway',
         status: 'running',
-        mode: 'demo',
+        mode: UPSTREAM,
         port: PORT,
-        scenarios: [...SCENARIOS],
-        upstream: null
+        scenarios: UPSTREAM === 'mock' ? [...SCENARIOS] : [],
+        upstream: UPSTREAM === 'real' ? LLAMA_TOOLS_API : null
     });
 });
 
+if (UPSTREAM === 'real') {
+    const proxyOptions = {
+        target: LLAMA_TOOLS_API,
+        changeOrigin: true,
+        logLevel: 'silent',
+        fixRequestBody,
+        onProxyReq(proxyReq, req, res) {
+            res.on('close', () => {
+                if (!res.writableEnded) proxyReq.destroy();
+            });
+        },
+        onProxyRes(proxyRes) {
+            proxyRes.headers['cache-control'] = 'no-cache, no-transform';
+            proxyRes.headers['x-accel-buffering'] = 'no';
+        },
+        onError(error, req, res) {
+            console.error('[Proxy]', error.message);
+            if (res && !res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({
+                    error: { message: 'LlamaTools upstream unavailable', detail: error.message }
+                }));
+            }
+        }
+    };
+    app.post('/v1/chat/completions', createProxyMiddleware(proxyOptions));
+    app.get('/v1/models', createProxyMiddleware(proxyOptions));
+} else {
+app.use(express.json({ limit: '10mb' }));
 app.get('/v1/models', (req, res) => {
     const now = Math.floor(Date.now() / 1000);
     res.json({
@@ -362,6 +395,7 @@ app.post('/v1/chat/completions', async (req, res) => {
         res.off('close', markDisconnected);
     }
 });
+}
 
 function resolveWorkspacePath(inputPath) {
     const raw = typeof inputPath === 'string' ? inputPath : '';
@@ -649,7 +683,10 @@ app.get('/api/file/watch', (req, res) => {
 app.use(express.static(path.join(__dirname), { index: 'index.html' }));
 
 app.listen(PORT, HOST, () => {
-    console.log(`LlamaTools Mock running at http://${HOST}:${PORT}`);
+    console.log(`LlamaTools Frontend Gateway running at http://${HOST}:${PORT}`);
     console.log(`Static dir: ${__dirname}`);
-    console.log('Scenarios: /mock normal | think | tools | error | 500 | hang');
+    console.log(`Upstream: ${UPSTREAM}${UPSTREAM === 'real' ? ' -> ' + LLAMA_TOOLS_API : ''}`);
+    if (UPSTREAM === 'mock') {
+        console.log('Scenarios: /mock normal | think | tools | error | 500 | hang');
+    }
 });

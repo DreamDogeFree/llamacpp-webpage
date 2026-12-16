@@ -1,0 +1,144 @@
+/* 主题：汽水（碳酸像素气泡）
+ * 移植自根目录「气泡_汽水.html」：低分辨率画布上不断上浮的像素球气泡，
+ * 带成核冒泡点、摆动、高频颤动、爆裂碎屑；CSS 放大画布得到复古像素颗粒感。
+ * 背景 DOM（.bg-soda > canvas）由 themes/themes.js 在切换到本主题时创建、切走时移除。
+ *
+ * 性能提示：气泡数量上限 900，且标签页隐藏 / 减弱动态时暂停绘制。
+ */
+html[data-theme="soda"] {
+  color-scheme: dark;
+
+  --bg-page: #080F14;
+  --glass: rgba(9, 17, 22, .68);
+  --glass-highlight: rgba(255, 255, 255, .06);
+  --panel-blur: blur(20px) saturate(150%);
+
+  --w-05: rgba(255, 255, 255, .05);
+  --w-06: rgba(255, 255, 255, .06);
+  --w-07: rgba(255, 255, 255, .07);
+  --w-08: rgba(255, 255, 255, .08);
+  --w-09: rgba(255, 255, 255, .09);
+  --w-10: rgba(255, 255, 255, .10);
+  --w-11: rgba(255, 255, 255, .11);
+  --w-12: rgba(255, 255, 255, .12);
+  --w-13: rgba(255, 255, 255, .13);
+  --w-14: rgba(255, 255, 255, .14);
+  --w-30: rgba(255, 255, 255, .30);
+  --w-45: rgba(255, 255, 255, .45);
+
+  --k-04: rgba(0, 0, 0, .4);
+  --k-12: rgba(0, 0, 0, .12);
+  --k-25: rgba(0, 0, 0, .25);
+  --k-35: rgba(0, 0, 0, .35);
+
+  --menu-bg: #132029;
+  --input-bg: #0D1720;
+  --option-bg: #101B23;
+  --gutter-bg: #0C1620;
+
+  --text-1: #ECFDF3;
+  --text-2: #DCF5E7;
+  --text-3: #BEE6D1;
+  --text-4: #A8D2BC;
+  --text-code: #CFEEDD;
+  --text-del: #A9B5AE;
+  --stop-text: #FEE2E2;
+
+  --muted-1: #86A99A;
+  --muted-2: #749587;
+  --muted-3: #587568;
+  --muted-4: #446055;
+
+  /* 强调色：荧光汽水绿 */
+  --accent-1: #00FF66;
+  --accent-2: #B8FFD8;
+  --accent-3: #6BFFA8;
+  --accent-4: #E6FFF0;
+
+  --indigo-18: rgba(0, 255, 102, .16);
+  --indigo-22: rgba(0, 255, 102, .20);
+  --indigo-25: rgba(0, 255, 102, .23);
+  --indigo-32: rgba(0, 255, 102, .30);
+  --indigo-35: rgba(0, 255, 102, .34);
+  --indigo-46: rgba(0, 255, 102, .44);
+  --indigo-line: rgba(107, 255, 168, .65);
+  --indigo-line-strong: rgba(107, 255, 168, .7);
+  --indigo-line-soft: rgba(107, 255, 168, .25);
+  --indigo-resizer: rgba(107, 255, 168, .35);
+  --focus-ring: rgba(0, 255, 102, .55);
+  --stop-bg: rgba(239, 68, 68, .30);
+
+  --diff-add-bg: rgba(0, 255, 102, .13);
+  --diff-add-bar: rgba(0, 255, 102, .65);
+  --diff-del-bg: rgba(248, 113, 113, .13);
+  --diff-del-bar: rgba(248, 113, 113, .6);
+}
+
+html[data-theme="soda"] body {
+  background-color: #080F14;
+}
+
+/* ============ 像素气泡背景层 ============ */
+.bg-soda {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: #080F14;
+}
+.bg-soda canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  /* 低分辨率画布放大 → 像素颗粒质感（关掉平滑） */
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+/* 四周暗角，把视线聚到中间；同时压住边缘气泡的杂讯 */
+.bg-soda::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 78% 72% at 50% 48%, transparent 46%, rgba(4, 10, 13, .62) 100%);
+}
+
+/* ============ 可读性加固 ============ */
+
+/* 1) 对话气泡：偏青的暗色毛玻璃，把像素颗粒虚化成柔和雾面 */
+html[data-theme="soda"] .msg .body {
+  background: rgba(10, 20, 26, .58);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border-color: rgba(107, 255, 168, .14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05), 0 6px 20px rgba(0, 0, 0, .26);
+}
+/* 用户气泡：荧光绿调，和主题强调色呼应 */
+html[data-theme="soda"] .msg.user .body {
+  background: rgba(0, 168, 84, .26);
+  border-color: rgba(0, 255, 102, .26);
+}
+
+/* 2) 正文文字暗影护盾：把字从颗粒背景里"托"出来 */
+html[data-theme="soda"] .msg .body,
+html[data-theme="soda"] .msg .role {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .45), 0 0 8px rgba(0, 0, 0, .25);
+}
+
+/* 3) 底部输入框：压实底板，保证输入文字对比 */
+html[data-theme="soda"] .prompt-box {
+  background: rgba(9, 17, 23, .88);
+  backdrop-filter: blur(24px) saturate(130%);
+  -webkit-backdrop-filter: blur(24px) saturate(130%);
+  border-color: rgba(255, 255, 255, .10);
+}
+html[data-theme="soda"] .prompt-box textarea,
+html[data-theme="soda"] .prompt-box input {
+  color: #FFFFFF;
+  caret-color: #00FF66;
+}
+html[data-theme="soda"] .prompt-box textarea::placeholder,
+html[data-theme="soda"] .prompt-box input::placeholder {
+  color: #8FA89C;
+  opacity: 1;
+}

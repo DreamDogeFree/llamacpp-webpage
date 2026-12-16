@@ -96,6 +96,14 @@ html[data-theme="day"] {
   --code-attr: #A16207;
   --code-property: #1D4ED8;
   --code-regex: #0F766E;
+
+  /* 日间彩色文本：白底高对比 */
+  --rich-red: #C2410C;
+  --rich-green: #15803D;
+  --rich-blue: #1D4ED8;
+  --rich-purple: #7E22CE;
+  --rich-orange: #B45309;
+  --rich-gray: #475569;
 }
 
 html[data-theme="day"] body {

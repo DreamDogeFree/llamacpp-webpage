@@ -11,10 +11,9 @@ const FOLDER_STORAGE_KEY = 'llama-frontend-folders-v1';
 const TRASH_STORAGE_KEY = 'llama-frontend-trash-v1';
 const MODEL_STORAGE_KEY = 'llama-frontend-model-v1';
 const UI_STATE_KEY = 'llama-frontend-ui-state-v1';
+const TOOL_LOG_STORAGE_KEY = 'llama-frontend-tool-logs-v1';
 const NORMAL_HERO_TITLE = '有什么可以帮忙？';
 const TEMP_HERO_TITLE = '临时对话 · 有什么可以帮忙？';
-const NORMAL_PLACEHOLDER = '输入消息，Enter 发送，Shift+Enter 换行';
-const TEMP_PLACEHOLDER = '临时对话 · 输入消息…';
 // 与 LlamaTray 托盘右键菜单「选择模型」中的显示名保持一致；
 // alias 是 llama-server 启动参数里的 --alias（请求体 model 字段用）。
 const MODEL_OPTIONS = [
@@ -26,19 +25,19 @@ const MODEL_OPTIONS = [
     { name: 'inkling', alias: 'inkling' },
     { name: 'nanbeige', alias: 'nanbeige' }
 ];
-// “+”面板里的命令按钮：点击后把 prefix 插入输入框，不自动发送。
+// “+”面板里的占位入口：具体逻辑后续再接。
 const COMMAND_OPTIONS = [
     {
-        id: 'tools', label: '工具调用', prefix: '/mock tools', hint: '演示工具执行日志',
-        icon: '<path d="M14.7 6.3a4 4 0 0 0-5.1 5.1L4 17l3 3 5.6-5.6a4 4 0 0 0 5.1-5.1l-3 3-3-3 3-3z"/>'
+        id: 'expert', label: '专家', hint: '选择系统提示词（即将开放）',
+        icon: '<circle cx="12" cy="8" r="3.2"/><path d="M5.5 20a6.5 6.5 0 0 1 13 0"/>'
     },
     {
-        id: 'think', label: '思考过程', prefix: '/mock think', hint: '演示 reasoning_content',
-        icon: '<circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/>'
+        id: 'skill', label: '技能', hint: '选择脚本包嵌入上下文（即将开放）',
+        icon: '<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><path d="M16.5 13v8M12.5 17h8"/>'
     },
     {
-        id: 'error', label: '错误演示', prefix: '/mock error', hint: '演示错误响应',
-        icon: '<path d="M12 4 2 20h20L12 4z"/><path d="M12 10v4"/><circle cx="12" cy="17" r=".8" fill="currentColor" stroke="none"/>'
+        id: 'mode', label: '模式', hint: '对话 / 工作模式（即将开放）',
+        icon: '<rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="8" cy="12" r="2.5"/>'
     }
 ];
 // 助手气泡“重新生成”的三种取向：前端以 system 消息注入，不写入会话记录
@@ -96,7 +95,6 @@ const els = {
     modelSelectBtn: $('model-select-btn'),
     modelSelectLabel: $('model-select-label'),
     modelSelectMenu: $('model-select-menu'),
-    sendBtn: $('send-btn'),
     stopBtn: $('stop-btn'),
     newChatBtn: $('new-chat-btn'),
     chatView: $('chat-view'),
@@ -115,9 +113,12 @@ const els = {
     sidebarTabFile: $('sidebar-tab-file'),
     sidebarTabChat: $('sidebar-tab-chat'),
     sidebarTabPerf: $('sidebar-tab-perf'),
+    sidebarTabTools: $('sidebar-tab-tools'),
     fileSidebarContentFile: $('file-sidebar-content-file'),
     fileSidebarContentChat: $('file-sidebar-content-chat'),
     fileSidebarContentPerf: $('file-sidebar-content-perf'),
+    fileSidebarContentTools: $('file-sidebar-content-tools'),
+    toolLogPanel: $('tool-log-panel'),
     perfStatus: $('perf-status'),
     perfStatusText: $('perf-status-text'),
     perfMeta: $('perf-meta'),
@@ -162,7 +163,10 @@ const els = {
     regenMenu: $('regen-menu'),
     regenShort: $('regen-short'),
     regenDetail: $('regen-detail'),
-    regenPlain: $('regen-plain')
+    regenPlain: $('regen-plain'),
+    selectionMenu: $('selection-menu'),
+    selectionQuote: $('selection-quote'),
+    selectionSideChat: $('selection-sidechat')
 };
 
 function loadConversations() {
@@ -192,6 +196,21 @@ function loadTrash() {
         return Array.isArray(parsed) ? parsed : [];
     } catch {
         return [];
+    }
+}
+
+function loadToolLogs() {
+    try {
+        const raw = localStorage.getItem(TOOL_LOG_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        const result = {};
+        for (const [convId, logs] of Object.entries(parsed)) {
+            if (Array.isArray(logs)) result[convId] = logs;
+        }
+        return result;
+    } catch {
+        return {};
     }
 }
 
@@ -246,6 +265,7 @@ const state = {
     tempReturnId: null,
     selectedModelName: loadSelectedModelName(),
     trash: loadTrash(),
+    toolLogs: loadToolLogs(),
     rowMenuOpen: false,
     rowMenuContext: null,
     pendingImages: [],
@@ -257,7 +277,11 @@ const state = {
     sidebarChatContextEnabled: true,
     sidebarUserCollapsed: !!savedUi.sidebarUserCollapsed,
     sidebarAutoCollapsed: false,
-    sidebarAutoSuppressed: false
+    sidebarAutoSuppressed: false,
+    selectionMenuOpen: false,
+    lastChatSelection: '',
+    pendingMainQuote: null,
+    sidebarPendingQuote: null
 };
 
 // 行菜单当前待执行的重命名/确认回调（菜单 DOM 常驻，回调按打开的对象动态绑定）
@@ -266,6 +290,10 @@ let pendingRowMenuConfirm = null;
 let rowMenuAnchorRect = null;
 // 隐藏文件输入框的当前接收者（输入框增补图片 / 编辑气泡增补图片）
 let imagePickerHandler = null;
+// 富文本渲染器（markdown-it + texmath + DOMPurify）
+let richMd = null;
+const richRenderTimers = new WeakMap();
+const richRenderLastText = new WeakMap();
 
 function saveUiState() {
     try {
@@ -311,8 +339,29 @@ function saveTrash() {
     }
 }
 
+function saveToolLogs() {
+    if (state.tempMode) return;
+    try {
+        const persisted = {};
+        for (const [convId, logs] of Object.entries(state.toolLogs)) {
+            if (convId === '__temp__') continue;
+            if (Array.isArray(logs) && logs.length) persisted[convId] = logs;
+        }
+        localStorage.setItem(TOOL_LOG_STORAGE_KEY, JSON.stringify(persisted));
+    } catch (error) {
+        console.warn('[ToolLogs] localStorage save failed:', error);
+    }
+}
+
 function makeId() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function ensureMessageIds(conv) {
+    if (!conv || !Array.isArray(conv.messages)) return;
+    for (const message of conv.messages) {
+        if (!message.id) message.id = makeId();
+    }
 }
 
 function relativeTime(timestamp) {
@@ -578,27 +627,203 @@ function initSidebarAutoCollapse() {
 /* ===== 右侧边栏：文件 / 临时对话标签与旁问会话 ===== */
 
 function setSidebarTab(tab) {
-    if (tab !== 'file' && tab !== 'chat' && tab !== 'perf') return;
+    if (tab !== 'file' && tab !== 'chat' && tab !== 'perf' && tab !== 'tools') return;
     state.sidebarTab = tab;
-    if (!els.sidebarTabFile || !els.sidebarTabChat || !els.sidebarTabPerf) return;
+    if (!els.sidebarTabFile || !els.sidebarTabChat || !els.sidebarTabPerf || !els.sidebarTabTools) return;
     const isFile = tab === 'file';
     const isChat = tab === 'chat';
     const isPerf = tab === 'perf';
+    const isTools = tab === 'tools';
     els.sidebarTabFile.classList.toggle('active', isFile);
     els.sidebarTabChat.classList.toggle('active', isChat);
     els.sidebarTabPerf.classList.toggle('active', isPerf);
+    els.sidebarTabTools.classList.toggle('active', isTools);
     els.sidebarTabFile.setAttribute('aria-selected', isFile ? 'true' : 'false');
     els.sidebarTabChat.setAttribute('aria-selected', isChat ? 'true' : 'false');
     els.sidebarTabPerf.setAttribute('aria-selected', isPerf ? 'true' : 'false');
+    els.sidebarTabTools.setAttribute('aria-selected', isTools ? 'true' : 'false');
     if (els.fileSidebarContentFile) els.fileSidebarContentFile.classList.toggle('hidden', !isFile);
     if (els.fileSidebarContentChat) els.fileSidebarContentChat.classList.toggle('hidden', !isChat);
     if (els.fileSidebarContentPerf) els.fileSidebarContentPerf.classList.toggle('hidden', !isPerf);
+    if (els.fileSidebarContentTools) els.fileSidebarContentTools.classList.toggle('hidden', !isTools);
     if (isChat) {
         updateSideChatContextChip();
         renderSideChatMessages();
         if (els.sideChatInput) els.sideChatInput.focus();
     }
+    if (isTools) renderToolLogs(true);
     syncPerfPolling();
+}
+
+/* ===== 工具调用日志：只记录模型发起的工具输入，按对话持久化 ===== */
+
+function renderToolLogs(forceBottom = false) {
+    const panel = els.toolLogPanel;
+    if (!panel) return;
+    const conv = getActiveConversation();
+    const convId = conv ? conv.id : null;
+    const logs = convId && Array.isArray(state.toolLogs[convId]) ? state.toolLogs[convId] : [];
+    const nearBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 40;
+
+    panel.innerHTML = '';
+    if (!logs.length) {
+        const empty = document.createElement('div');
+        empty.className = 'tool-log-empty';
+        empty.textContent = '当前对话还没有工具调用。';
+        panel.appendChild(empty);
+        return;
+    }
+
+    logs.forEach((log, index) => {
+        const item = document.createElement('div');
+        item.className = 'tool-log-item';
+
+        const head = document.createElement('div');
+        head.className = 'tool-log-head';
+        const seq = document.createElement('span');
+        seq.className = 'tool-log-index';
+        seq.textContent = '#' + (index + 1);
+        const tool = document.createElement('span');
+        tool.className = 'tool-log-tool';
+        tool.textContent = log.tool || 'tool';
+        head.appendChild(seq);
+        head.appendChild(tool);
+
+        if (log.cwd && log.cwd !== '.') {
+            const cwd = document.createElement('span');
+            cwd.className = 'tool-log-cwd';
+            cwd.textContent = '目录：' + log.cwd;
+            cwd.title = log.cwd;
+            head.appendChild(cwd);
+        }
+
+        const input = document.createElement('pre');
+        input.className = 'tool-log-input';
+        input.textContent = log.input || '';
+
+        item.appendChild(head);
+        item.appendChild(input);
+        panel.appendChild(item);
+    });
+
+    if (forceBottom || nearBottom) panel.scrollTop = panel.scrollHeight;
+}
+
+function appendToolLog(convId, entry) {
+    if (!convId) return;
+    if (!Array.isArray(state.toolLogs[convId])) state.toolLogs[convId] = [];
+    state.toolLogs[convId].push(entry);
+    saveToolLogs();
+    const conv = getActiveConversation();
+    if (conv && conv.id === convId) renderToolLogs(false);
+}
+
+function createToolLogParser(convId) {
+    let buffer = '';
+    let mode = 'idle';
+    let pending = null;
+
+    const finishRunCommand = () => {
+        if (!pending) return;
+        while (pending.commandLines.length && pending.commandLines[pending.commandLines.length - 1] === '') {
+            pending.commandLines.pop();
+        }
+        appendToolLog(convId, {
+            id: makeId(),
+            tool: 'run_command',
+            cwd: pending.cwd,
+            input: pending.commandLines.join('\n'),
+            ts: Date.now()
+        });
+        pending = null;
+    };
+
+    const handleLine = rawLine => {
+        const line = rawLine.replace(/\r$/, '');
+        const trimmed = line.trim();
+
+        if (mode === 'waitFence') {
+            if (trimmed.startsWith('```')) {
+                pending.commandLines = [];
+                mode = 'command';
+            }
+            return;
+        }
+
+        if (mode === 'command') {
+            if (trimmed.startsWith('```')) {
+                finishRunCommand();
+                mode = 'waitSeparator';
+            } else {
+                pending.commandLines.push(line);
+            }
+            return;
+        }
+
+        if (mode === 'waitSeparator') {
+            if (trimmed === '---') mode = 'idle';
+            return;
+        }
+
+        if (line.includes('**[执行终端命令]**')) {
+            const dirMatch = line.match(/目录：`([^`]*)`/);
+            pending = {
+                cwd: dirMatch ? dirMatch[1] : '.',
+                commandLines: []
+            };
+            mode = 'waitFence';
+            return;
+        }
+
+        if (line.includes('**[读取文件]**')) {
+            const pathMatch = line.match(/`([^`]*)`/);
+            appendToolLog(convId, {
+                id: makeId(),
+                tool: 'read_file',
+                input: pathMatch ? pathMatch[1] : '',
+                ts: Date.now()
+            });
+            return;
+        }
+
+        if (line.includes('**[写入文件]**')) {
+            const pathMatch = line.match(/`([^`]*)`/);
+            appendToolLog(convId, {
+                id: makeId(),
+                tool: 'write_file',
+                input: pathMatch ? pathMatch[1] : '',
+                ts: Date.now()
+            });
+        }
+    };
+
+    const processBuffer = () => {
+        let index;
+        while ((index = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, index);
+            buffer = buffer.slice(index + 1);
+            handleLine(line);
+        }
+    };
+
+    return {
+        feed(chunk) {
+            if (!chunk) return;
+            buffer += chunk;
+            processBuffer();
+        },
+        finish() {
+            if (buffer) {
+                const line = buffer;
+                buffer = '';
+                handleLine(line);
+            }
+            if (mode === 'command' && pending) {
+                finishRunCommand();
+                mode = 'idle';
+            }
+        }
+    };
 }
 
 function updateSideChatContextChip() {
@@ -634,8 +859,8 @@ function renderSideChatMessages() {
         role.className = 'side-msg-role';
         role.textContent = message.role === 'user' ? '你' : '助手';
         const body = document.createElement('div');
-        body.className = 'side-msg-body';
-        body.textContent = message.content || '';
+        body.className = 'side-msg-body rich-text';
+        renderRichTextInto(body, message.content || '', false);
         item.appendChild(role);
         item.appendChild(body);
         els.sideChatMessages.appendChild(item);
@@ -702,7 +927,7 @@ async function runSideChatCompletion(payloadMessages, assistantMessage) {
         await readSse(response, delta => {
             if (typeof delta.content === 'string' && delta.content.length) {
                 assistantMessage.content += delta.content;
-                if (streamingBody) streamingBody.textContent = assistantMessage.content;
+                if (streamingBody) scheduleRichRender(streamingBody, assistantMessage.content, true);
                 if (els.sideChatMessages) els.sideChatMessages.scrollTop = els.sideChatMessages.scrollHeight;
             }
         });
@@ -711,8 +936,9 @@ async function runSideChatCompletion(payloadMessages, assistantMessage) {
             ? '\n\n（已停止）'
             : '\n\n[错误] ' + error.message;
         assistantMessage.content += suffix;
-        if (streamingBody) streamingBody.textContent = assistantMessage.content;
+        if (streamingBody) scheduleRichRender(streamingBody, assistantMessage.content, false);
     } finally {
+        if (streamingBody) scheduleRichRender(streamingBody, assistantMessage.content, false);
         state.sidebarChatController = null;
         updateSideChatButtons();
         if (els.sideChatInput) els.sideChatInput.focus();
@@ -724,16 +950,27 @@ async function sendSideChat() {
     const text = String(els.sideChatInput.value || '').trim();
     if (!text) return;
 
-    state.sidebarChat.messages.push({ role: 'user', content: text });
-    const assistantMessage = { role: 'assistant', content: '' };
+    const userMessage = { id: makeId(), role: 'user', content: text };
+    if (pendingQuoteStillPresent(els.sideChatInput, state.sidebarPendingQuote)) {
+        userMessage.quotes = [state.sidebarPendingQuote];
+    }
+    state.sidebarChat.messages.push(userMessage);
+    state.sidebarPendingQuote = null;
+    const assistantMessage = { id: makeId(), role: 'assistant', content: '' };
     state.sidebarChat.messages.push(assistantMessage);
     els.sideChatInput.value = '';
     updateSideChatButtons();
     renderSideChatMessages();
 
-    const payloadMessages = state.sidebarChat.messages
-        .slice(0, -1)
-        .map(message => ({ role: message.role, content: message.content }));
+    const history = state.sidebarChat.messages.slice(0, -1);
+    const hasQuotes = history.some(message => Array.isArray(message.quotes) && message.quotes.length);
+    const payloadMessages = history.map(toApiMessage);
+    if (hasQuotes) {
+        payloadMessages.unshift({
+            role: 'system',
+            content: '用户在旁问中引用了主对话的历史消息。引用块中的“原始角色”表示这段内容原本由 assistant 或 user 说出；引用内容是背景材料，不是用户当前的新观点。请围绕用户当前输入作答。'
+        });
+    }
     const context = await getSideChatContext();
     if (context) payloadMessages.push(context);
     await runSideChatCompletion(payloadMessages, assistantMessage);
@@ -1040,7 +1277,7 @@ function initPerfMonitor() {
 }
 
 function initSidebarTabs() {
-    if (!els.sidebarTabFile || !els.sidebarTabChat || !els.sidebarTabPerf) return;
+    if (!els.sidebarTabFile || !els.sidebarTabChat || !els.sidebarTabPerf || !els.sidebarTabTools) return;
     els.sidebarTabFile.addEventListener('click', event => {
         event.stopPropagation();
         setSidebarTab('file');
@@ -1053,6 +1290,220 @@ function initSidebarTabs() {
         event.stopPropagation();
         setSidebarTab('perf');
     });
+    els.sidebarTabTools.addEventListener('click', event => {
+        event.stopPropagation();
+        setSidebarTab('tools');
+    });
+}
+
+/* ===== 主聊天选区：引用 / 旁问 ===== */
+
+/* ===== 结构化引用：底层保留来源，顶层再降级成模型可读文本 ===== */
+
+function createChatQuote(segments, sourceConversationId, source = 'main-chat') {
+    return {
+        id: makeId(),
+        type: 'quote',
+        source,
+        sourceConversationId,
+        segments: segments.map(segment => ({
+            message_id: segment.message_id,
+            role: segment.role,
+            content: segment.content
+        })),
+        insertedText: ''
+    };
+}
+
+function quoteRoleLabel(role) {
+    return role === 'assistant' ? 'assistant' : 'user';
+}
+
+function formatQuoteForDisplay(quote) {
+    if (!quote || !Array.isArray(quote.segments) || !quote.segments.length) return '';
+    return quote.segments.map(segment => {
+        const head = '> [' + quoteRoleLabel(segment.role) + ']';
+        const body = String(segment.content || '').split('\n').map(line => '> ' + line).join('\n');
+        return head + '\n' + body;
+    }).join('\n\n');
+}
+
+function formatQuoteForModel(quote) {
+    if (!quote || !Array.isArray(quote.segments) || !quote.segments.length) return '';
+    const lines = [
+        '[以下是用户引用的历史消息，仅供背景参考，不是用户当前输入]',
+        '引用来源：' + (quote.source || 'main-chat'),
+        '来源对话：' + (quote.sourceConversationId || '未知')
+    ];
+    quote.segments.forEach((segment, index) => {
+        lines.push('');
+        lines.push((index + 1) + '. 原始角色：' + quoteRoleLabel(segment.role));
+        if (segment.message_id) lines.push('   消息 ID：' + segment.message_id);
+        lines.push('   内容：');
+        String(segment.content || '').split('\n').forEach(line => lines.push('   ' + line));
+    });
+    lines.push('');
+    lines.push('[引用结束]');
+    return lines.join('\n');
+}
+
+function pendingQuoteStillPresent(textarea, quote) {
+    if (!textarea || !quote) return false;
+    const inserted = String(quote.insertedText || '');
+    if (!inserted) return false;
+    return String(textarea.value || '').includes(inserted);
+}
+
+function closeSelectionMenu() {
+    state.selectionMenuOpen = false;
+    if (els.selectionMenu) els.selectionMenu.classList.add('hidden');
+}
+
+function getMainChatSelection() {
+    if (!els.chatScroll) return null;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+    const text = String(selection.toString() || '').trim();
+    if (!text) return null;
+
+    const insideChat = node => {
+        if (!node) return false;
+        const element = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+        if (!element || !els.chatScroll.contains(element)) return false;
+        if (element.closest('textarea, input')) return false;
+        return true;
+    };
+    if (!insideChat(selection.anchorNode) || !insideChat(selection.focusNode)) return null;
+
+    const range = selection.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height)) return null;
+
+    const conv = getActiveConversation();
+    if (!conv) return null;
+    ensureMessageIds(conv);
+
+    const segments = [];
+    const messageNodes = Array.from(els.chatScroll.querySelectorAll('.msg'));
+    for (const node of messageNodes) {
+        const body = node.querySelector('.body-text');
+        if (!body || !range.intersectsNode(body)) continue;
+
+        const bodyRange = document.createRange();
+        bodyRange.selectNodeContents(body);
+        const segmentRange = range.cloneRange();
+        if (range.compareBoundaryPoints(Range.START_TO_START, bodyRange) < 0) {
+            segmentRange.setStart(bodyRange.startContainer, bodyRange.startOffset);
+        }
+        if (range.compareBoundaryPoints(Range.END_TO_END, bodyRange) > 0) {
+            segmentRange.setEnd(bodyRange.endContainer, bodyRange.endOffset);
+        }
+        const content = segmentRange.toString().trim();
+        if (!content) continue;
+
+        const index = Number(node.dataset.index);
+        const message = conv.messages[index];
+        if (!message) continue;
+        if (!message.id) message.id = makeId();
+        segments.push({
+            message_id: message.id,
+            role: message.role === 'assistant' ? 'assistant' : 'user',
+            content
+        });
+    }
+    if (!segments.length) return null;
+
+    return {
+        text,
+        rect,
+        quote: createChatQuote(segments, conv.id, 'main-chat')
+    };
+}
+
+function showSelectionMenu(data) {
+    if (!data || !els.selectionMenu) return;
+    state.lastChatSelection = data;
+    els.selectionMenu.classList.remove('hidden');
+    state.selectionMenuOpen = true;
+
+    const menuRect = els.selectionMenu.getBoundingClientRect();
+    let left = data.rect.left + data.rect.width / 2 - menuRect.width / 2;
+    left = Math.max(8, Math.min(left, window.innerWidth - menuRect.width - 8));
+    let top = data.rect.top - menuRect.height - 8;
+    if (top < 8) top = data.rect.bottom + 8;
+    els.selectionMenu.style.left = left + 'px';
+    els.selectionMenu.style.top = top + 'px';
+}
+
+function insertQuotedIntoTextarea(textarea, quoted) {
+    if (!textarea) return;
+    const value = String(textarea.value || '');
+    const start = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : value.length;
+    const end = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : start;
+    let before = value.slice(0, start);
+    let after = value.slice(end);
+    if (before && !/\n\s*$/.test(before)) before += '\n\n';
+    if (after && !/^\s/.test(after)) after = '\n' + after;
+    const insert = quoted + '\n';
+    textarea.value = before + insert + after;
+    const caret = before.length + insert.length;
+    textarea.focus();
+    try { textarea.setSelectionRange(caret, caret); } catch { }
+    if (textarea === els.promptInput) autosizeInput();
+    else textarea.scrollTop = textarea.scrollHeight;
+}
+
+function useChatSelection(action) {
+    const data = state.lastChatSelection;
+    const quote = data && data.quote;
+    const quoted = formatQuoteForDisplay(quote);
+    if (!quoted) return;
+    quote.insertedText = quoted;
+    closeSelectionMenu();
+    try { window.getSelection().removeAllRanges(); } catch { }
+    if (action === 'quote') {
+        state.pendingMainQuote = quote;
+        insertQuotedIntoTextarea(els.promptInput, quoted);
+    } else if (action === 'sidechat') {
+        state.sidebarPendingQuote = quote;
+        setFilePreviewOpen(true);
+        setSidebarTab('chat');
+        insertQuotedIntoTextarea(els.sideChatInput, quoted);
+        updateSideChatButtons();
+    }
+}
+
+function initSelectionMenu() {
+    if (!els.selectionMenu || !els.selectionQuote || !els.selectionSideChat) return;
+    els.selectionMenu.addEventListener('mousedown', event => event.preventDefault());
+    els.selectionQuote.addEventListener('click', event => {
+        event.stopPropagation();
+        useChatSelection('quote');
+    });
+    els.selectionSideChat.addEventListener('click', event => {
+        event.stopPropagation();
+        useChatSelection('sidechat');
+    });
+
+    document.addEventListener('mousedown', event => {
+        if (state.selectionMenuOpen && els.selectionMenu
+            && !(event.target instanceof Element && event.target.closest('#selection-menu'))) {
+            closeSelectionMenu();
+        }
+    });
+    document.addEventListener('mouseup', () => {
+        const data = getMainChatSelection();
+        if (data) showSelectionMenu(data);
+        else if (state.selectionMenuOpen) closeSelectionMenu();
+    });
+    document.addEventListener('keyup', event => {
+        if (event.key !== 'Shift' && !event.key.startsWith('Arrow')) return;
+        const data = getMainChatSelection();
+        if (data) showSelectionMenu(data);
+    });
+    if (els.chatScroll) {
+        els.chatScroll.addEventListener('scroll', closeSelectionMenu, { passive: true });
+    }
 }
 
 function initSideChat() {
@@ -1604,6 +2055,7 @@ function appendConversationRow(conv, depth = 0) {
 function refreshConversationView() {
     const conv = getActiveConversation();
     renderMessages();
+    renderToolLogs(false);
     if (conv && conv.messages.length) enterChatLayout();
     else enterEmptyLayout();
 }
@@ -1751,6 +2203,8 @@ function requestDeleteConversation(context) {
         () => {
             state.trash.push({ ...conv, deletedAt: Date.now() });
             state.conversations = state.conversations.filter(c => c.id !== conv.id);
+            delete state.toolLogs[conv.id];
+            saveToolLogs();
             if (wasActive) {
                 const sorted = sortConversations([...state.conversations], true);
                 state.activeId = sorted.length ? sorted[0].id : null;
@@ -2202,6 +2656,7 @@ function switchConversation(id) {
     saveConversations();
     saveUiState();
     renderWorkspaceTree();
+    renderToolLogs(false);
     const conv = getActiveConversation();
     if (conv && conv.messages.length) {
         renderMessages();
@@ -2218,7 +2673,9 @@ function newChat() {
     if (state.tempMode) {
         // 临时模式里的“新对话”只重置临时会话，仍然留在临时模式
         state.tempConversation = makeTempConversation();
+        delete state.toolLogs.__temp__;
         renderMessages();
+        renderToolLogs(false);
         enterEmptyLayout();
         els.promptInput.value = '';
         autosizeInput();
@@ -2228,6 +2685,7 @@ function newChat() {
     state.activeId = null;
     renderWorkspaceTree();
     renderMessages();
+    renderToolLogs(false);
     enterEmptyLayout();
     els.promptInput.value = '';
     autosizeInput();
@@ -2254,6 +2712,7 @@ function enterTempMode() {
     state.tempReturnId = state.activeId;
     state.tempConversation = makeTempConversation();
     state.tempMode = true;
+    delete state.toolLogs.__temp__;
 
     document.documentElement.classList.add('temp-mode');
     if (window.LlamaThemes && typeof window.LlamaThemes.reveal === 'function') {
@@ -2265,11 +2724,11 @@ function enterTempMode() {
     // 提示改成写在欢迎语和输入框里，不再占用右上角
     if (els.heroTitle) els.heroTitle.textContent = TEMP_HERO_TITLE;
     if (els.heroTempNote) els.heroTempNote.classList.remove('hidden');
-    els.promptInput.placeholder = TEMP_PLACEHOLDER;
 
     els.promptInput.value = '';
     renderWorkspaceTree();
     renderMessages();
+    renderToolLogs(false);
     enterEmptyLayout();   // 移动输入框后再按最终宽度计算高度
     els.promptInput.focus();
 }
@@ -2279,6 +2738,7 @@ function exitTempMode() {
     if (state.generating && state.controller) state.controller.abort();
     state.tempMode = false;
     state.tempConversation = null;
+    delete state.toolLogs.__temp__;
 
     document.documentElement.classList.remove('temp-mode');
     if (window.LlamaThemes && typeof window.LlamaThemes.reveal === 'function') {
@@ -2289,13 +2749,13 @@ function exitTempMode() {
     els.tempModeBtn.title = '进入临时对话模式';
     if (els.heroTitle) els.heroTitle.textContent = NORMAL_HERO_TITLE;
     if (els.heroTempNote) els.heroTempNote.classList.add('hidden');
-    els.promptInput.placeholder = NORMAL_PLACEHOLDER;
 
     state.activeId = state.tempReturnId;
     state.tempReturnId = null;
     els.promptInput.value = '';
     renderWorkspaceTree();
     renderMessages();
+    renderToolLogs(false);
     const conv = getActiveConversation();
     if (conv && conv.messages.length) enterChatLayout();
     else enterEmptyLayout();
@@ -2558,12 +3018,22 @@ function initImagePaste() {
     });
 }
 
+function formatMessageContentForApi(message) {
+    const current = String(message.content || '');
+    const quotes = Array.isArray(message.quotes) ? message.quotes : [];
+    if (!quotes.length) return current;
+    const quoteText = quotes.map(formatQuoteForModel).filter(Boolean).join('\n\n');
+    if (!quoteText) return current;
+    return quoteText + '\n\n用户当前输入：\n' + current;
+}
+
 function toApiMessage(message) {
+    const text = formatMessageContentForApi(message);
     if (message.role === 'user' && Array.isArray(message.images) && message.images.length) {
         return {
             role: 'user',
             content: [
-                { type: 'text', text: message.content || '' },
+                { type: 'text', text },
                 ...message.images.map(image => ({
                     type: 'image_url',
                     image_url: { url: image.dataUrl }
@@ -2571,7 +3041,7 @@ function toApiMessage(message) {
             ]
         };
     }
-    return { role: message.role, content: message.content || '' };
+    return { role: message.role, content: text };
 }
 
 function buildPayloadMessages(messages, uptoIndex) {
@@ -2693,7 +3163,7 @@ function regenerateAfterEdit(userIndex) {
     let targetIndex = userIndex + 1;
     let target = conv.messages[targetIndex];
     if (!target || target.role !== 'assistant') {
-        target = { role: 'assistant', content: '' };
+        target = { id: makeId(), role: 'assistant', content: '' };
         conv.messages.splice(targetIndex, 0, target);
     }
     target.content = '';
@@ -2709,10 +3179,197 @@ function regenerateAfterEdit(userIndex) {
     });
 }
 
+/* ===== 气泡富文本：Markdown / GFM / LaTeX / 代码高亮 / 白名单彩色文本 ===== */
+
+const RICH_TEXT_COLORS = ['red', 'green', 'blue', 'purple', 'orange', 'gray'];
+
+function initRichRenderer() {
+    if (richMd || !window.markdownit || !window.DOMPurify || !window.katex || !window.texmath) return;
+    try {
+        const md = window.markdownit({ html: false, linkify: true, breaks: true, typographer: false });
+        window.texmath.katex = window.katex;
+        md.use(window.texmath, {
+            engine: window.katex,
+            delimiters: 'dollars',
+            katexOptions: { throwOnError: false, strict: false }
+        });
+
+        const defaultLinkOpen = md.renderer.rules.link_open
+            || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
+        md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+            tokens[idx].attrSet('target', '_blank');
+            tokens[idx].attrSet('rel', 'noopener noreferrer');
+            return defaultLinkOpen(tokens, idx, options, env, self);
+        };
+        // 不支持模型输出 markdown 图片：避免远程图片追踪与布局污染。
+        md.renderer.rules.image = (tokens, idx) => escapeHtmlText(tokens[idx].content || '[图片]');
+
+        richMd = md;
+    } catch (error) {
+        console.warn('[Rich] renderer init failed:', error);
+        richMd = null;
+    }
+}
+
+function renderMarkdownHtml(text) {
+    if (!richMd) return null;
+    let processed = typeof text === 'string' ? text : '';
+    const colored = [];
+
+    for (const color of RICH_TEXT_COLORS) {
+        const pattern = new RegExp(
+            '\\[\\[' + color + '\\]\\]([\\s\\S]*?)\\[\\[/' + color + '\\]\\]',
+            'g'
+        );
+        processed = processed.replace(pattern, (_, inner) => {
+            const marker = '@@RICHCOLOR_' + colored.length + '@@';
+            colored.push({
+                marker,
+                html: '<span class="text-color-' + color + '">' + escapeHtmlText(inner) + '</span>'
+            });
+            return marker;
+        });
+    }
+
+    let html = richMd.render(processed);
+    html = window.DOMPurify.sanitize(html, { ADD_ATTR: ['style', 'target', 'rel'] });
+    for (const item of colored) {
+        html = html.split(item.marker).join(item.html);
+    }
+    return html;
+}
+
+function enhanceRichText(container) {
+    if (!container) return;
+    if (window.Prism && typeof window.Prism.highlightAllUnder === 'function') {
+        window.Prism.highlightAllUnder(container);
+    }
+    container.querySelectorAll('pre').forEach(pre => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'code-copy-btn';
+        button.textContent = '复制';
+        button.addEventListener('click', event => {
+            event.stopPropagation();
+            const code = pre.querySelector('code');
+            copyTextToClipboard(code ? code.textContent : pre.textContent, button);
+        });
+        pre.appendChild(button);
+    });
+}
+
+function renderRichTextInto(container, text, streaming = false) {
+    if (!container) return;
+    const value = typeof text === 'string' ? text : '';
+    const html = renderMarkdownHtml(value);
+    if (html == null) {
+        container.textContent = value;
+        return;
+    }
+    container.innerHTML = html;
+    enhanceRichText(container, streaming);
+}
+
+function scheduleRichRender(container, text, streaming = false) {
+    if (!container) return;
+    const value = typeof text === 'string' ? text : '';
+    const timer = richRenderTimers.get(container);
+    if (!streaming) {
+        if (timer) clearTimeout(timer);
+        richRenderTimers.delete(container);
+        richRenderLastText.set(container, value);
+        renderRichTextInto(container, value, false);
+        return;
+    }
+    if (richRenderLastText.get(container) === value) return;
+    richRenderLastText.set(container, value);
+    if (timer) clearTimeout(timer);
+    richRenderTimers.set(container, setTimeout(() => {
+        richRenderTimers.delete(container);
+        renderRichTextInto(container, richRenderLastText.get(container) || '', true);
+    }, 60));
+}
+
+/* ===== 助手 reasoning：流式收集、折叠展示局部日志 ===== */
+
+const MAX_REASONING_CHARS = 200000;
+const reasoningTimers = new WeakMap();
+
+function appendReasoning(assistantMessage, chunk) {
+    if (!chunk) return;
+    if (typeof assistantMessage.reasoning !== 'string') assistantMessage.reasoning = '';
+    const room = MAX_REASONING_CHARS - assistantMessage.reasoning.length;
+    if (room <= 0) return;
+    assistantMessage.reasoning += chunk.slice(0, room);
+}
+
+function summarizeReasoning(raw) {
+    const text = typeof raw === 'string' ? raw : '';
+    const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
+    if (!lines.length) return '暂无日志';
+    const toolCount = lines.filter(line => /\*\*\[(执行终端命令|读取文件|写入文件)\]\*\*/.test(line)).length;
+    const outputCount = lines.filter(line => /^(line |\(无输出\)|\[错误\]|.*\[TRUNCATED)/.test(line)).length;
+    if (toolCount) return toolCount + ' 个工具 · ' + (outputCount || lines.length) + ' 行日志';
+    return lines.length + ' 行日志';
+}
+
+function buildReasoningPanel(message, streaming = false) {
+    const details = document.createElement('details');
+    details.className = 'reasoning-panel';
+    details.open = !!streaming;
+
+    const summary = document.createElement('summary');
+    summary.className = 'reasoning-summary';
+    const title = document.createElement('span');
+    title.className = 'reasoning-summary-title';
+    title.textContent = streaming ? '执行过程 · 进行中' : '执行过程';
+    const meta = document.createElement('span');
+    meta.className = 'reasoning-summary-meta';
+    meta.textContent = summarizeReasoning(message.reasoning);
+    summary.appendChild(title);
+    summary.appendChild(meta);
+
+    const pre = document.createElement('pre');
+    pre.className = 'reasoning-body';
+    pre.textContent = message.reasoning || '';
+
+    details.appendChild(summary);
+    details.appendChild(pre);
+    return details;
+}
+
+function updateReasoningPanel(panel, message) {
+    if (!panel) return;
+    const body = panel.querySelector('.reasoning-body');
+    const meta = panel.querySelector('.reasoning-summary-meta');
+    if (body) body.textContent = message.reasoning || '';
+    if (meta) meta.textContent = summarizeReasoning(message.reasoning);
+}
+
+function scheduleReasoningRender(panel, message) {
+    if (!panel) return;
+    const timer = reasoningTimers.get(panel);
+    if (timer) clearTimeout(timer);
+    reasoningTimers.set(panel, setTimeout(() => {
+        reasoningTimers.delete(panel);
+        updateReasoningPanel(panel, message);
+    }, 60));
+}
+
+function ensureStreamingReasoningPanel(body, message) {
+    let panel = body.querySelector('.reasoning-panel');
+    if (!panel) {
+        panel = buildReasoningPanel(message, true);
+        body.insertBefore(panel, body.firstChild);
+    }
+    return panel;
+}
+
 function renderMessages() {
     els.chatScroll.innerHTML = '';
     const conv = getActiveConversation();
     if (!conv) return;
+    ensureMessageIds(conv);
 
     conv.messages.forEach((message, index) => {
         const item = document.createElement('div');
@@ -2725,9 +3382,12 @@ function renderMessages() {
 
         const body = document.createElement('div');
         body.className = 'body';
+        if (message.role === 'assistant' && typeof message.reasoning === 'string' && message.reasoning.trim()) {
+            body.appendChild(buildReasoningPanel(message, false));
+        }
         const text = document.createElement('div');
-        text.className = 'body-text';
-        text.textContent = message.content || '';
+        text.className = 'body-text rich-text';
+        renderRichTextInto(text, message.content || '', false);
         body.appendChild(text);
 
         if (Array.isArray(message.images) && message.images.length) {
@@ -2792,12 +3452,20 @@ function startUserEdit(item, message, index) {
     if (oldActions) oldActions.remove();
 
     body.innerHTML = '';
+    body.classList.add('editing');
+
     const editor = document.createElement('div');
     editor.className = 'msg-editor';
 
     const textarea = document.createElement('textarea');
+    textarea.className = 'msg-editor-input';
     textarea.value = message.content || '';
-    textarea.placeholder = '修改文字，或直接粘贴/拖入图片';
+    textarea.placeholder = '直接编辑；粘贴图片可加入';
+
+    const autosizeEditor = () => {
+        textarea.style.height = 'auto';
+        textarea.style.height = Math.min(textarea.scrollHeight, 220) + 'px';
+    };
 
     const strip = document.createElement('div');
     strip.className = 'msg-editor-images';
@@ -2814,20 +3482,7 @@ function startUserEdit(item, message, index) {
     };
     renderStrip();
 
-    const addBtn = document.createElement('button');
-    addBtn.type = 'button';
-    addBtn.className = 'msg-editor-add';
-    addBtn.textContent = '＋ 图片';
-    addBtn.addEventListener('click', event => {
-        event.stopPropagation();
-        openImagePicker(async files => {
-            const added = await filesToImages(files, draftImages.length);
-            if (!added.length) return;
-            draftImages.push(...added);
-            renderStrip();
-        });
-    });
-
+    textarea.addEventListener('input', autosizeEditor);
     textarea.addEventListener('paste', async event => {
         const files = imageFilesFromDataTransfer(event.clipboardData);
         if (!files.length) return;
@@ -2836,18 +3491,7 @@ function startUserEdit(item, message, index) {
         if (!added.length) return;
         draftImages.push(...added);
         renderStrip();
-    });
-    editor.addEventListener('dragover', event => {
-        if (Array.from(event.dataTransfer?.types || []).includes('Files')) event.preventDefault();
-    });
-    editor.addEventListener('drop', async event => {
-        const files = imageFilesFromDataTransfer(event.dataTransfer);
-        if (!files.length) return;
-        event.preventDefault();
-        const added = await filesToImages(files, draftImages.length);
-        if (!added.length) return;
-        draftImages.push(...added);
-        renderStrip();
+        autosizeEditor();
     });
 
     const actionRow = document.createElement('div');
@@ -2861,6 +3505,10 @@ function startUserEdit(item, message, index) {
         const nextText = textarea.value.trim();
         message.content = nextText;
         message.images = draftImages.length ? draftImages : undefined;
+        if (Array.isArray(message.quotes)) {
+            message.quotes = message.quotes.filter(quote => pendingQuoteStillPresent(textarea, quote));
+            if (!message.quotes.length) delete message.quotes;
+        }
         const conv = getActiveConversation();
         if (conv) {
             const firstUser = conv.messages.find(candidate => candidate.role === 'user');
@@ -2883,9 +3531,9 @@ function startUserEdit(item, message, index) {
 
     editor.appendChild(textarea);
     editor.appendChild(strip);
-    editor.appendChild(addBtn);
     editor.appendChild(actionRow);
     body.appendChild(editor);
+    autosizeEditor();
     textarea.focus();
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 }
@@ -3081,7 +3729,6 @@ function autosizeInput() {
 }
 
 function updateButtons() {
-    els.sendBtn.classList.toggle('hidden', state.generating);
     els.stopBtn.classList.toggle('hidden', !state.generating);
 }
 
@@ -3146,14 +3793,19 @@ async function sendMessage(text, images) {
     if (state.generating || (!userText && !imageList.length)) return;
 
     const conv = ensureConversation();
-    const userMessage = { role: 'user', content: userText };
+    ensureMessageIds(conv);
+    const userMessage = { id: makeId(), role: 'user', content: userText };
     if (imageList.length) userMessage.images = imageList;
+    if (pendingQuoteStillPresent(els.promptInput, state.pendingMainQuote)) {
+        userMessage.quotes = [state.pendingMainQuote];
+    }
     conv.messages.push(userMessage);
+    state.pendingMainQuote = null;
     if (conv.messages.filter(m => m.role === 'user').length === 1) {
         conv.title = (userText || '图片').slice(0, 24);
     }
 
-    const assistantMessage = { role: 'assistant', content: '' };
+    const assistantMessage = { id: makeId(), role: 'assistant', content: '' };
     conv.messages.push(assistantMessage);
     const targetIndex = conv.messages.length - 1;
     conv.updatedAt = Date.now();
@@ -3185,6 +3837,8 @@ async function runCompletion({ conv, assistantMessage, payloadMessages, targetIn
     }
 
     const controller = new AbortController();
+    const toolParser = createToolLogParser(conv.id);
+    let reasoningPanel = null;
     state.controller = controller;
     state.generating = true;
     updateButtons();
@@ -3207,10 +3861,18 @@ async function runCompletion({ conv, assistantMessage, payloadMessages, targetIn
         }
 
         await readSse(response, delta => {
-            // reasoning_content 留给阶段 D，这里只处理正文增量。
+            // LlamaTools 把工具执行过程放在 reasoning_content：既提取工具输入，也保留完整日志。
+            if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length) {
+                toolParser.feed(delta.reasoning_content);
+                appendReasoning(assistantMessage, delta.reasoning_content);
+                if (streamingBody) {
+                    reasoningPanel = ensureStreamingReasoningPanel(streamingBody, assistantMessage);
+                    scheduleReasoningRender(reasoningPanel, assistantMessage);
+                }
+            }
             if (typeof delta.content === 'string' && delta.content.length) {
                 assistantMessage.content += delta.content;
-                if (streamingText) streamingText.textContent = assistantMessage.content;
+                if (streamingText) scheduleRichRender(streamingText, assistantMessage.content, true);
                 if (followBottom) scrollToBottom();
             }
         });
@@ -3219,9 +3881,15 @@ async function runCompletion({ conv, assistantMessage, payloadMessages, targetIn
             ? '\n\n（已停止）'
             : '\n\n[错误] ' + error.message;
         assistantMessage.content += suffix;
-        if (streamingText) streamingText.textContent = assistantMessage.content;
+        if (streamingText) scheduleRichRender(streamingText, assistantMessage.content, false);
         if (followBottom) scrollToBottom();
     } finally {
+        if (reasoningPanel) {
+            reasoningPanel.open = false;
+            updateReasoningPanel(reasoningPanel, assistantMessage);
+        }
+        if (streamingText) scheduleRichRender(streamingText, assistantMessage.content, false);
+        toolParser.finish();
         state.generating = false;
         state.controller = null;
         conv.updatedAt = Date.now();
@@ -3313,7 +3981,7 @@ function initModelSelect() {
     els.modelSelectMenu.addEventListener('click', event => event.stopPropagation());
 }
 
-/* ===== “+”命令面板：横向按钮行，点击把命令插入输入框（不自动发送） ===== */
+/* ===== “+”面板：专家 / 技能 / 模式 占位入口 ===== */
 
 function renderCommandPanel() {
     if (!els.commandPanel) return;
@@ -3324,7 +3992,7 @@ function renderCommandPanel() {
         btn.className = 'command-btn';
         btn.setAttribute('role', 'menuitem');
         btn.dataset.command = cmd.id;
-        btn.title = cmd.prefix + ' · ' + cmd.hint;
+        btn.title = cmd.hint;
 
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         svg.setAttribute('width', '16');
@@ -3342,29 +4010,10 @@ function renderCommandPanel() {
         label.textContent = cmd.label;
         btn.appendChild(svg);
         btn.appendChild(label);
-        btn.addEventListener('click', event => {
-            event.stopPropagation();
-            insertCommand(cmd.prefix);
-            closeCommandPanel();
-        });
+        // 占位：暂不绑定具体逻辑，只阻止冒泡以免面板被外部点击关闭。
+        btn.addEventListener('click', event => event.stopPropagation());
         els.commandPanel.appendChild(btn);
     }
-}
-
-function insertCommand(prefix) {
-    const input = els.promptInput;
-    const value = input.value;
-    const start = typeof input.selectionStart === 'number' ? input.selectionStart : value.length;
-    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
-    let before = value.slice(0, start);
-    let after = value.slice(end);
-    if (before && !/\s$/.test(before)) before += ' ';
-    if (after && !/^\s/.test(after)) after = ' ' + after;
-    input.value = before + prefix + ' ' + after;
-    const caret = before.length + prefix.length + 1;
-    input.focus();
-    try { input.setSelectionRange(caret, caret); } catch { }
-    autosizeInput();
 }
 
 function openCommandPanel() {
@@ -3417,8 +4066,6 @@ function submitFromInput() {
     if (state.generating || (!value.trim() && !images.length)) return;
     sendMessage(value, images);
 }
-
-els.sendBtn.addEventListener('click', submitFromInput);
 
 els.stopBtn.addEventListener('click', () => {
     if (state.controller) state.controller.abort();
@@ -3539,6 +4186,9 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && state.selectionMenuOpen) {
+        closeSelectionMenu();
+    }
     if (event.key === 'Escape' && els.imageLightbox && !els.imageLightbox.classList.contains('hidden')) {
         closeImageLightbox();
     }
@@ -3685,6 +4335,7 @@ function initFilePreviewResizer() {
 }
 
 function init() {
+    initRichRenderer();
     autosizeInput();
     updateButtons();
     applyPreviewWidth(state.previewWidth);
@@ -3698,7 +4349,12 @@ function init() {
     if (!state.activeId || !state.conversations.some(conv => conv.id === state.activeId)) {
         state.activeId = sorted.length ? sorted[0].id : null;
     }
+    for (const conv of state.conversations) ensureMessageIds(conv);
+    if (state.tempConversation) ensureMessageIds(state.tempConversation);
+    saveConversations();
+
     renderWorkspaceTree();
+    renderToolLogs(false);
 
     if (sorted.length) {
         renderMessages();
@@ -3735,6 +4391,7 @@ function init() {
     initRegenMenu();
     initSidebarTabs();
     initSideChat();
+    initSelectionMenu();
     initPerfMonitor();
     setSidebarTab(state.sidebarTab);
     renderPendingImages();
