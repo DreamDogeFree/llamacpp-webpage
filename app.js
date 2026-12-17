@@ -253,8 +253,9 @@ const state = {
     expandedFolders: new Set(Array.isArray(savedUi.expandedFolders) ? savedUi.expandedFolders : ['none']),
     showAllConversations: new Set(Array.isArray(savedUi.showAllConversations) ? savedUi.showAllConversations : []),
     activeId: typeof savedUi.activeId === 'string' ? savedUi.activeId : null,
-    generating: false,
-    controller: null,
+    // 后台生成：每个会话一个独立任务，切换/新建不再中断后端
+    generations: new Map(), // convId -> { controller, conv, assistantMessage, targetIndex, followBottom, finished }
+
     workspaceSearchOpen: false,
     workspaceMenuOpen: false,
     themeMenuOpen: false,
@@ -271,7 +272,7 @@ const state = {
     pendingImages: [],
     regenMenuOpen: false,
     regenMessageIndex: null,
-    sidebarTab: 'file',
+    sidebarTab: ['file', 'chat', 'perf', 'tools'].includes(savedUi.sidebarTab) ? savedUi.sidebarTab : 'file',
     sidebarChat: { messages: [] },
     sidebarChatController: null,
     sidebarChatContextEnabled: true,
@@ -308,6 +309,7 @@ function saveUiState() {
             expandedFolders: Array.from(state.expandedFolders),
             showAllConversations: Array.from(state.showAllConversations),
             activeId: state.activeId,
+            sidebarTab: state.sidebarTab,
             sidebarUserCollapsed: state.sidebarUserCollapsed
         }));
     } catch { }
@@ -355,6 +357,64 @@ function saveToolLogs() {
 
 function makeId() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+/* ===== 后台生成任务：按会话 id 独立管理，切换/新建不再中断后端 =====
+ * state.generations: convId -> { controller, conv, assistantMessage, targetIndex, followBottom }
+ * 同一个会话只允许一个生成任务；不同会话可以并行，互不干扰。 */
+function isConvGenerating(convId) {
+    return !!(convId && state.generations.has(convId));
+}
+
+function anyGenerating() {
+    return state.generations.size > 0;
+}
+
+// 当前正在查看的会话 id（含临时模式），用于把流式内容写进正确的 DOM
+function currentViewConvId() {
+    if (state.tempMode) return '__temp__';
+    return state.activeId || null;
+}
+
+// 依据生成任务定位当前可见的目标气泡节点；不在当前会话则返回 null（只更新数据，不碰 DOM）
+function findStreamingNodes(task) {
+    if (!task || task.convId !== currentViewConvId()) return null;
+    const item = task.targetIndex == null
+        ? els.chatScroll.lastElementChild
+        : els.chatScroll.querySelector('.msg[data-index="' + task.targetIndex + '"]');
+    if (!item) return null;
+    const body = item.querySelector('.body');
+    const text = body ? body.querySelector('.body-text') : null;
+    return { body, text, item };
+}
+
+function refreshGenerationUi() {
+    // 会话行的生成亮点 + 顶部停止按钮（只针对当前会话）
+    renderWorkspaceTree();
+    updateButtons();
+}
+
+function startGenerationTask(task) {
+    // 若该会话已有任务（理论上被 sendMessage 挡住），先中止旧的
+    const prev = state.generations.get(task.convId);
+    if (prev && prev.controller) {
+        try { prev.controller.abort(); } catch { }
+    }
+    state.generations.set(task.convId, task);
+    refreshGenerationUi();
+}
+
+function finishGenerationTask(convId) {
+    if (convId) state.generations.delete(convId);
+    refreshGenerationUi();
+}
+
+function stopGenerationForConv(convId) {
+    const task = state.generations.get(convId) || null;
+    if (task && task.controller) {
+        try { task.controller.abort(); } catch { }
+    }
+    return task;
 }
 
 function ensureMessageIds(conv) {
@@ -653,6 +713,7 @@ function setSidebarTab(tab) {
     }
     if (isTools) renderToolLogs(true);
     syncPerfPolling();
+    saveUiState();
 }
 
 /* ===== 工具调用日志：只记录模型发起的工具输入，按对话持久化 ===== */
@@ -865,7 +926,7 @@ function renderSideChatMessages() {
         item.appendChild(body);
         els.sideChatMessages.appendChild(item);
     });
-    els.sideChatMessages.scrollTop = els.sideChatMessages.scrollHeight;
+    // 不再自动滚到底部：保留侧问当前滚动位置
 }
 
 function updateSideChatButtons() {
@@ -928,9 +989,9 @@ async function runSideChatCompletion(payloadMessages, assistantMessage) {
             if (typeof delta.content === 'string' && delta.content.length) {
                 assistantMessage.content += delta.content;
                 if (streamingBody) scheduleRichRender(streamingBody, assistantMessage.content, true);
-                if (els.sideChatMessages) els.sideChatMessages.scrollTop = els.sideChatMessages.scrollHeight;
+                // 不再自动滚到底部
             }
-        });
+        }, timings => perfCaptureTimings(timings));
     } catch (error) {
         const suffix = error.name === 'AbortError'
             ? '\n\n（已停止）'
@@ -950,6 +1011,10 @@ async function sendSideChat() {
     const text = String(els.sideChatInput.value || '').trim();
     if (!text) return;
 
+    // 发送前记录滚动状态：贴底则发送后跟随，否则保留用户当前位置
+    const wasAtBottom = isAtBottom(els.sideChatMessages);
+    const prevScrollTop = els.sideChatMessages ? els.sideChatMessages.scrollTop : 0;
+
     const userMessage = { id: makeId(), role: 'user', content: text };
     if (pendingQuoteStillPresent(els.sideChatInput, state.sidebarPendingQuote)) {
         userMessage.quotes = [state.sidebarPendingQuote];
@@ -961,6 +1026,12 @@ async function sendSideChat() {
     els.sideChatInput.value = '';
     updateSideChatButtons();
     renderSideChatMessages();
+    // 重建后恢复滚动：贴底则跟到新消息，否则保持用户原来的阅读位置
+    if (wasAtBottom) {
+        els.sideChatMessages.scrollTop = els.sideChatMessages.scrollHeight;
+    } else if (els.sideChatMessages) {
+        els.sideChatMessages.scrollTop = prevScrollTop;
+    }
 
     const history = state.sidebarChat.messages.slice(0, -1);
     const hasQuotes = history.some(message => Array.isArray(message.quotes) && message.quotes.length);
@@ -995,6 +1066,8 @@ const PERF_API_BASE = (() => {
     return 'http://127.0.0.1:8765/';
 })();
 const PERF_POLL_MS = 500;
+// llama.cpp /slots 代理（同源，走 8091 网关）；与 8765 采集器并列，互不依赖。
+const PERF_SLOTS_API = API_BASE ? API_BASE + '/api/perf/slots' : '/api/perf/slots';
 const PERF_METRIC_DEFS = {
     busy:      { label: '繁忙槽位',   unit: '个',     digits: 0, pair: 'slots' },
     slots:     { label: '槽位总数',   unit: '个',     digits: 0 },
@@ -1022,7 +1095,24 @@ const perfState = {
     cap: {},
     colorMap: {},
     latest: null,
+    // 预填充耗时（事件驱动，来自聊天响应 timings.prompt_ms，非轮询）
+    prefillMs: null,
+    prefillAt: 0,
+    // /slots 轮询数据（预填充进度 + KV 占比）
+    slots: null,
+    slotsOk: false,
 };
+
+// 从聊天响应末帧的 timings 捕获预填充耗时，写入状态并即时刷新对应卡片。
+function perfCaptureTimings(timings) {
+    if (!timings || typeof timings !== 'object') return;
+    const ms = Number(timings.prompt_ms);
+    if (Number.isFinite(ms)) {
+        perfState.prefillMs = ms;
+        perfState.prefillAt = Date.now();
+        renderPerfExtras();
+    }
+}
 
 function perfFmt(value, digits) {
     if (value == null || Number.isNaN(value)) return '—';
@@ -1227,22 +1317,126 @@ function renderPerfData(data) {
     }
 }
 
+async function fetchPerfSlots() {
+    try {
+        const response = await fetch(PERF_SLOTS_API, { cache: 'no-store' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const data = await response.json();
+        perfState.slots = Array.isArray(data) && data.length ? data[0] : (data && typeof data === 'object' ? data : null);
+        perfState.slotsOk = true;
+    } catch {
+        perfState.slots = null;
+        perfState.slotsOk = false;
+    }
+}
+
+function renderPerfExtras() {
+    // 1) 预填充耗时（事件驱动，来自聊天响应 timings.prompt_ms）
+    const timeCard = $('perf-prefill-time-card');
+    const timeValue = $('perf-prefill-time-value');
+    const timeSub = $('perf-prefill-time-sub');
+    if (timeCard && timeValue && timeSub) {
+        if (Number.isFinite(perfState.prefillMs)) {
+            const ms = perfState.prefillMs;
+            timeValue.textContent = ms >= 1000 ? (ms / 1000).toFixed(2) : ms.toFixed(0);
+            const unitEl = timeValue.parentElement.querySelector('.perf-unit');
+            if (unitEl) unitEl.textContent = ms >= 1000 ? 's' : 'ms';
+            const age = perfState.prefillAt ? Math.round((Date.now() - perfState.prefillAt) / 1000) : 0;
+            timeSub.textContent = '最近一次生成 · ' + (age < 1 ? '刚刚' : age + 's 前');
+            timeCard.classList.remove('is-error');
+        } else {
+            timeValue.textContent = '—';
+            const unitEl = timeValue.parentElement.querySelector('.perf-unit');
+            if (unitEl) unitEl.textContent = 'ms';
+            timeSub.textContent = '等待一次生成完成…';
+        }
+    }
+
+    // 2) 预填充进度（来自 /slots）
+    // n_prompt_tokens_processed 只统计"本次实际重算"的 token；命中 KV 前缀缓存的
+    // token（n_prompt_tokens_cache）无需重算、已就绪，必须一并计入进度，否则
+    // 缓存命中率高时进度会长期卡在极低值（如 4/7150），与实际已开始 decode 矛盾。
+    const progCard = $('perf-prefill-progress-card');
+    const progValue = $('perf-prefill-progress-value');
+    const progFill = $('perf-prefill-progress-fill');
+    const progSub = $('perf-prefill-progress-sub');
+    const slot = perfState.slotsOk ? perfState.slots : null;
+    if (progCard && progValue && progFill && progSub) {
+        const total = slot ? Number(slot.n_prompt_tokens) : NaN;
+        const processed = slot ? Number(slot.n_prompt_tokens_processed) : NaN;
+        const cached = slot ? Number(slot.n_prompt_tokens_cache) : NaN;
+        const processedOk = Number.isFinite(processed) ? processed : 0;
+        const cachedOk = Number.isFinite(cached) ? cached : 0;
+        if (Number.isFinite(total) && total > 0 && (Number.isFinite(processed) || Number.isFinite(cached))) {
+            const done = Math.min(total, processedOk + cachedOk);
+            const pct = Math.min(100, Math.max(0, (done / total) * 100));
+            progValue.textContent = pct.toFixed(1);
+            progFill.style.width = pct.toFixed(1) + '%';
+            progSub.textContent = '缓存 ' + Math.round(cachedOk) + ' + 计算 ' + Math.round(processedOk)
+                + ' / ' + Math.round(total) + ' tok'
+                + (slot.is_processing ? ' · 处理中' : ' · 空闲');
+            progCard.classList.remove('is-error');
+        } else {
+            progValue.textContent = '—';
+            progFill.style.width = '0%';
+            progSub.textContent = perfState.slotsOk ? '本轮无待处理 prompt' : '/slots 不可用';
+        }
+    }
+
+    // 3) KV 上下文缓存占比（饼图，来自 n_prompt_tokens / n_ctx）
+    const kvCard = $('perf-kv-card');
+    const kvPie = $('perf-kv-pie');
+    const kvPieValue = $('perf-kv-pie-value');
+    const kvUsed = $('perf-kv-used');
+    const kvTotal = $('perf-kv-total');
+    const kvState = $('perf-kv-state');
+    const kvSub = $('perf-kv-sub');
+    if (kvCard && kvPie && kvPieValue && kvUsed && kvTotal && kvState && kvSub) {
+        const nCtx = slot ? Number(slot.n_ctx) : NaN;
+        const nUsed = slot ? Number(slot.n_prompt_tokens) : NaN;
+        if (Number.isFinite(nCtx) && nCtx > 0 && Number.isFinite(nUsed)) {
+            const ratio = Math.min(100, Math.max(0, (nUsed / nCtx) * 100));
+            kvPie.style.setProperty('--pct', (ratio * 3.6).toFixed(2) + 'deg');
+            kvPieValue.textContent = ratio.toFixed(1) + '%';
+            kvUsed.textContent = Math.round(nUsed).toLocaleString('zh-CN') + ' tok';
+            kvTotal.textContent = Math.round(nCtx).toLocaleString('zh-CN') + ' tok';
+            kvState.textContent = slot.is_processing ? '处理中' : '空闲';
+            kvSub.textContent = '上下文窗口已占用 ' + ratio.toFixed(1) + '%';
+            kvCard.classList.remove('is-error');
+        } else {
+            kvPie.style.setProperty('--pct', '0deg');
+            kvPieValue.textContent = '—';
+            kvUsed.textContent = '—';
+            kvTotal.textContent = '—';
+            kvState.textContent = '—';
+            kvSub.textContent = perfState.slotsOk ? '无上下文数据' : '/slots 不可用';
+        }
+    }
+}
+
 async function fetchPerfData() {
     if (!perfState.running) return;
     const runId = perfState.runId;
-    try {
-        const response = await fetch(PERF_API_BASE, { cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const data = await response.json();
-        if (!perfState.running || runId !== perfState.runId) return;
-        renderPerfData(data);
-    } catch {
-        if (!perfState.running || runId !== perfState.runId) return;
-        renderPerfOffline();
-    } finally {
-        if (perfState.running && runId === perfState.runId) {
-            perfState.timer = setTimeout(fetchPerfData, PERF_POLL_MS);
-        }
+    // 8765 采集器与 8080 /slots（经 8091 同源代理）互不依赖，任意一个失败不影响另一个。
+    await Promise.all([
+        (async () => {
+            try {
+                const response = await fetch(PERF_API_BASE, { cache: 'no-store' });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                const data = await response.json();
+                if (!perfState.running || runId !== perfState.runId) return;
+                renderPerfData(data);
+            } catch {
+                if (!perfState.running || runId !== perfState.runId) return;
+                renderPerfOffline();
+            }
+        })(),
+        fetchPerfSlots()
+    ]);
+    if (!perfState.running || runId !== perfState.runId) return;
+    renderPerfExtras();
+    if (perfState.running && runId === perfState.runId) {
+        perfState.timer = setTimeout(fetchPerfData, PERF_POLL_MS);
     }
 }
 
@@ -1914,7 +2108,9 @@ async function refreshFilePreview() {
 }
 
 async function openFilePreview(entry, force = false) {
-    setSidebarTab('file');
+    // force=true 是刷新后恢复预览内容，属于后台行为，不应把用户当前所在的标签强行切回 file。
+    // 只有用户主动点击文件（force=false）时才切到文件面板。
+    if (!force) setSidebarTab('file');
     const alreadyOpen = state.previewOpen;
     if (!alreadyOpen) setFilePreviewOpen(true);
     // 再次点击当前已打开的文件：保持边栏打开，不做处理；刷新恢复时 force 重读内容。
@@ -1989,7 +2185,8 @@ function appendConversationRow(conv, depth = 0) {
     btn.draggable = true;
     btn.className = 'conv-item ftree-row ftree-file'
         + (depth > 0 ? ' guided' : '')
-        + (!state.tempMode && conv.id === state.activeId ? ' active' : '');
+        + (!state.tempMode && conv.id === state.activeId ? ' active' : '')
+        + (isConvGenerating(conv.id) ? ' generating' : '');
     btn.dataset.convId = conv.id;
     btn.title = conv.title || '新对话';
     btn.style.paddingLeft = (10 + depth * 14) + 'px';
@@ -2001,6 +2198,13 @@ function appendConversationRow(conv, depth = 0) {
     const icon = document.createElement('span');
     icon.className = 'ftree-icon';
     icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 5h16v10H9l-5 4z"/></svg>';
+    // 后台生成亮点：会话正在生成时显示一个呼吸小绿点
+    let genDot = null;
+    if (isConvGenerating(conv.id)) {
+        genDot = document.createElement('span');
+        genDot.className = 'conv-gen-dot';
+        genDot.title = '正在生成';
+    }
     const titleSpan = document.createElement('span');
     titleSpan.className = 'conv-title ftree-name';
     titleSpan.textContent = conv.title || '新对话';
@@ -2009,6 +2213,7 @@ function appendConversationRow(conv, depth = 0) {
     timeSpan.textContent = relativeTime(conv.updatedAt);
     btn.appendChild(chevron);
     btn.appendChild(icon);
+    if (genDot) btn.appendChild(genDot);
     btn.appendChild(titleSpan);
     btn.appendChild(timeSpan);
 
@@ -2650,7 +2855,6 @@ function commitNewFolder() {
 }
 
 function switchConversation(id) {
-    if (state.generating) return;
     if (state.tempMode) exitTempMode();
     state.activeId = id;
     saveConversations();
@@ -2665,10 +2869,12 @@ function switchConversation(id) {
         renderMessages();
         enterEmptyLayout();
     }
+    // 切回来时更新停止按钮（若该会话仍在后台生成，应能点停止）
+    updateButtons();
 }
 
 function newChat() {
-    if (state.generating && state.controller) state.controller.abort();
+    // 不再 abort：后台会话继续生成，本会话只是切到空状态
     if (state.viewMode === 'files') exitFilesMode();
     if (state.tempMode) {
         // 临时模式里的“新对话”只重置临时会话，仍然留在临时模式
@@ -2705,7 +2911,7 @@ function makeTempConversation() {
 
 function enterTempMode() {
     if (state.tempMode) return;
-    if (state.generating && state.controller) state.controller.abort();
+    // 不再 abort：普通会话在后台继续生成
     closeCommandPanel();
     closeModelMenu();
     closeThemeMenu();
@@ -2735,7 +2941,7 @@ function enterTempMode() {
 
 function exitTempMode() {
     if (!state.tempMode) return;
-    if (state.generating && state.controller) state.controller.abort();
+    // 不再 abort：临时会话若在生成，继续在后台跑
     state.tempMode = false;
     state.tempConversation = null;
     delete state.toolLogs.__temp__;
@@ -2870,17 +3076,37 @@ function readImageFile(file) {
                 canvas.height = height;
                 const context = canvas.getContext('2d');
                 context.drawImage(image, 0, 0, width, height);
+                // llama.cpp 的图像解码只认 PNG/JPEG，不支持 WebP（会报
+                // "Failed to load image or audio file"）。
+                // 采样检测透明通道：带透明的图转 JPEG 会变黑底，保留 PNG；其余用 JPEG 体积更小。
+                let hasAlpha = false;
+                try {
+                    const sampleW = Math.min(width, 64);
+                    const sampleH = Math.min(height, 64);
+                    const sc = document.createElement('canvas');
+                    sc.width = sampleW; sc.height = sampleH;
+                    const sctx = sc.getContext('2d');
+                    sctx.drawImage(image, 0, 0, sampleW, sampleH);
+                    const px = sctx.getImageData(0, 0, sampleW, sampleH).data;
+                    for (let i = 3; i < px.length; i += 4) {
+                        if (px[i] < 250) { hasAlpha = true; break; }
+                    }
+                } catch { hasAlpha = /png/i.test(file.type || ''); }
+
                 let dataUrl = '';
                 try {
-                    dataUrl = canvas.toDataURL('image/webp', 0.82);
+                    dataUrl = hasAlpha
+                        ? canvas.toDataURL('image/png')
+                        : canvas.toDataURL('image/jpeg', 0.9);
                 } catch {
-                    dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+                    dataUrl = canvas.toDataURL('image/png');
                 }
+                if (!dataUrl.startsWith('data:image/')) dataUrl = canvas.toDataURL('image/png');
                 resolve({
                     id: makeId(),
                     name: file.name || '图片',
-                    mime: dataUrl.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg',
-                    dataUrl: dataUrl.startsWith('data:image/') ? dataUrl : original,
+                    mime: dataUrl.startsWith('data:image/png') ? 'image/png' : 'image/jpeg',
+                    dataUrl,
                     width, height
                 });
             };
@@ -3027,6 +3253,53 @@ function formatMessageContentForApi(message) {
     return quoteText + '\n\n用户当前输入：\n' + current;
 }
 
+// 把旧数据里的 WebP data URL 转成 llama.cpp 可解码的 JPEG/PNG（历史消息兼容）。
+// 返回新 dataUrl；无需转换或失败时返回原值。
+async function normalizeImageDataUrl(dataUrl) {
+    if (typeof dataUrl !== 'string' || !/^data:image\/webp/i.test(dataUrl)) return dataUrl;
+    try {
+        const image = await new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('webp decode failed'));
+            img.src = dataUrl;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = image.naturalWidth || image.width;
+        canvas.height = image.naturalHeight || image.height;
+        canvas.getContext('2d').drawImage(image, 0, 0);
+        return canvas.toDataURL('image/jpeg', 0.9);
+    } catch {
+        return dataUrl;
+    }
+}
+
+// 一次性迁移：把 localStorage 历史消息里的 WebP 图片转成 JPEG 并保存。
+async function migrateLegacyWebpImages() {
+    let changed = false;
+    const collections = [state.conversations];
+    if (state.tempConversation) collections.push([state.tempConversation]);
+    for (const list of collections) {
+        for (const conv of list) {
+            if (!Array.isArray(conv.messages)) continue;
+            for (const message of conv.messages) {
+                if (!Array.isArray(message.images)) continue;
+                for (const image of message.images) {
+                    if (typeof image.dataUrl === 'string' && /^data:image\/webp/i.test(image.dataUrl)) {
+                        const converted = await normalizeImageDataUrl(image.dataUrl);
+                        if (converted !== image.dataUrl) {
+                            image.dataUrl = converted;
+                            image.mime = converted.startsWith('data:image/png') ? 'image/png' : 'image/jpeg';
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (changed) saveConversations();
+}
+
 function toApiMessage(message) {
     const text = formatMessageContentForApi(message);
     if (message.role === 'user' && Array.isArray(message.images) && message.images.length) {
@@ -3092,7 +3365,7 @@ function closeRegenMenu() {
 }
 
 function openRegenMenu(anchor, index) {
-    if (!els.regenMenu || state.generating) return;
+    if (!els.regenMenu || isConvGenerating(currentViewConvId())) return;
     closeRowMenu();
     state.regenMenuOpen = true;
     state.regenMessageIndex = index;
@@ -3126,7 +3399,7 @@ function initRegenMenu() {
 }
 
 function regenerateAssistant(index, option) {
-    if (state.generating || index == null || !REGEN_INSTRUCTIONS[option]) return;
+    if (isConvGenerating(currentViewConvId()) || index == null || !REGEN_INSTRUCTIONS[option]) return;
     const conv = getActiveConversation();
     if (!conv) return;
     const target = conv.messages[index];
@@ -3150,7 +3423,7 @@ function regenerateAssistant(index, option) {
 
 // 编辑用户气泡后立刻重跑它后面的那条助手回复；若不存在则插入一条并生成。
 function regenerateAfterEdit(userIndex) {
-    if (state.generating) {
+    if (isConvGenerating(currentViewConvId())) {
         renderMessages();
         return;
     }
@@ -3186,6 +3459,19 @@ const RICH_TEXT_COLORS = ['red', 'green', 'blue', 'purple', 'orange', 'gray'];
 function initRichRenderer() {
     if (richMd || !window.markdownit || !window.DOMPurify || !window.katex || !window.texmath) return;
     try {
+        // Mermaid：本地 UMD，关闭自动扫描，只在气泡里按需渲染
+        if (window.mermaid && typeof window.mermaid.initialize === 'function') {
+            window.mermaid.initialize({
+                startOnLoad: false,
+            securityLevel: 'strict',
+            theme: 'base',
+            // 固定字体与字号：不要用 inherit，否则会继承气泡的 500 字重 / 27px 行高，
+            // 与 mermaid 计算 foreignObject 高度时用的默认字体不一致，导致多行中文被裁切。
+            fontFamily: 'Arial, "Microsoft YaHei", sans-serif',
+            fontSize: '14px',
+            flowchart: { htmlLabels: true, curve: 'basis' }
+            });
+        }
         const md = window.markdownit({ html: false, linkify: true, breaks: true, typographer: false });
         window.texmath.katex = window.katex;
         md.use(window.texmath, {
@@ -3239,23 +3525,131 @@ function renderMarkdownHtml(text) {
     return html;
 }
 
-function enhanceRichText(container) {
+function enhanceRichText(container, streaming = false) {
     if (!container) return;
     if (window.Prism && typeof window.Prism.highlightAllUnder === 'function') {
         window.Prism.highlightAllUnder(container);
     }
+    let mermaidSeq = 0;
     container.querySelectorAll('pre').forEach(pre => {
+        const code = pre.querySelector('code');
+        // 模型可能写 ```mermaid 或 ```Mermaid，markdown-it 生成的 class 大小写随之变化
+        const isMermaid = code && /(?:^|\s)language-mermaid(?:\s|$)/i.test(code.className || '');
+
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'code-copy-btn';
         button.textContent = '复制';
         button.addEventListener('click', event => {
             event.stopPropagation();
-            const code = pre.querySelector('code');
             copyTextToClipboard(code ? code.textContent : pre.textContent, button);
         });
         pre.appendChild(button);
+
+        // Mermaid 代码块：流式阶段先保留原代码（避免半成品与高频重渲染），
+        // 生成完成后异步渲染成 SVG；失败则保留原代码块。
+        if (isMermaid && !streaming && window.mermaid && typeof window.mermaid.render === 'function') {
+            const source = (code.textContent || '').trim();
+            if (source) renderMermaidBlock(pre, source, ++mermaidSeq);
+        }
     });
+}
+
+let mermaidRenderSeq = 0;
+async function renderMermaidBlock(pre, source, localSeq) {
+    // renderMessages 里 renderRichTextInto 在节点插入 DOM 之前调用，
+    // 这里等一帧让节点连上文档后再渲染，否则 isConnected=false 会漏掉。
+    if (!pre.isConnected) {
+        if (pre.dataset.mermaidPending) return;
+        pre.dataset.mermaidPending = '1';
+        const wait = () => {
+            if (!pre.isConnected) {
+                if (pre.dataset.mermaidRetry === '3') { delete pre.dataset.mermaidPending; return; }
+                pre.dataset.mermaidRetry = String((Number(pre.dataset.mermaidRetry) || 0) + 1);
+                requestAnimationFrame(wait);
+                return;
+            }
+            delete pre.dataset.mermaidPending;
+            renderMermaidBlock(pre, source, localSeq);
+        };
+        requestAnimationFrame(wait);
+        return;
+    }
+    if (pre.dataset.mermaidState) return;
+    pre.dataset.mermaidState = 'pending';
+    const id = 'mermaid-' + Date.now().toString(36) + '-' + (mermaidRenderSeq++);
+    try {
+        // 每次渲染前用当前主题变量重新初始化（initialize 可重复调用）
+        const vars = getMermaidThemeVariables();
+        window.mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'strict',
+            theme: 'base',
+            themeVariables: vars,
+            // 固定字体/字号，避免继承气泡粗体大行高导致 foreignObject 内多行文字被裁
+            fontFamily: 'Arial, "Microsoft YaHei", sans-serif',
+            fontSize: '14px',
+            flowchart: { htmlLabels: true, curve: 'basis' }
+        });
+        const result = await window.mermaid.render(id, source);
+        if (!pre.isConnected || pre.dataset.mermaidState !== 'pending') return;
+        const wrap = document.createElement('div');
+        wrap.className = 'mermaid-block';
+        wrap.innerHTML = result.svg;
+        // 记录源码，便于复制与失败回退
+        wrap.dataset.mermaidSource = source;
+        pre.replaceWith(wrap);
+        pre.dataset.mermaidState = 'done';
+    } catch (error) {
+        console.warn('[Mermaid] render failed:', error);
+        if (pre.isConnected) pre.dataset.mermaidState = 'error';
+    }
+}
+
+// 主题变化后，把已渲染的 mermaid 块按新主题重绘（用保存的源码）
+function rerenderMermaidBlocks() {
+    document.querySelectorAll('.mermaid-block[data-mermaid-source]').forEach(wrap => {
+        const source = wrap.dataset.mermaidSource || '';
+        if (!source) return;
+        const pre = document.createElement('pre');
+        pre.className = 'mermaid-rerender';
+        const code = document.createElement('code');
+        code.className = 'language-mermaid';
+        code.textContent = source;
+        pre.appendChild(code);
+        wrap.replaceWith(pre);
+        renderMermaidBlock(pre, source, 0);
+    });
+}
+
+// 依据当前主题返回 mermaid 的 base 主题变量；各主题配色不同但保证文字可读。
+function getMermaidThemeVariables() {
+    const cs = getComputedStyle(document.body);
+    const text = (cs.getPropertyValue('--text-1') || '#e6e6e6').trim();
+    const muted = (cs.getPropertyValue('--muted-2') || '#9aa0a6').trim();
+    const accent = (cs.getPropertyValue('--accent-1') || '#8b9cf5').trim();
+    const accent2 = (cs.getPropertyValue('--accent-3') || '#c4b5fd').trim();
+    const menu = (cs.getPropertyValue('--menu-bg') || '#1a1e2a').trim();
+    return {
+        primaryColor: accent,
+        primaryTextColor: '#ffffff',
+        primaryBorderColor: accent2,
+        lineColor: muted,
+        secondaryColor: menu,
+        tertiaryColor: menu,
+        mainBkg: accent,
+        nodeBorder: accent2,
+        clusterBkg: menu,
+        clusterBorder: muted,
+        titleColor: text,
+        textColor: text,
+        edgeLabelBackground: menu,
+        noteBkgColor: menu,
+        noteTextColor: text,
+        noteBorderColor: muted,
+        fontFamily: 'Arial, "Microsoft YaHei", sans-serif',
+        fontSize: '14px'
+    };
 }
 
 function renderRichTextInto(container, text, streaming = false) {
@@ -3270,15 +3664,42 @@ function renderRichTextInto(container, text, streaming = false) {
     enhanceRichText(container, streaming);
 }
 
+/* ===== 智能跟随滚动 =====
+ * 贴底时：新内容到达后自动跟随到底部；用户主动上翻（不在底部）时不打扰。
+ * 阈值 40px 容差：手滑轻微离开底部仍视为贴底。 */
+const FOLLOW_BOTTOM_THRESHOLD = 40;
+
+function isAtBottom(scrollEl, threshold = FOLLOW_BOTTOM_THRESHOLD) {
+    if (!scrollEl) return false;
+    return scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight <= threshold;
+}
+
+// 从富文本气泡节点找到它所属的滚动容器（主对话 / 侧问）
+function scrollParentForRich(container) {
+    if (!container || !container.closest) return null;
+    if (container.closest('#side-chat-messages')) return els.sideChatMessages;
+    if (container.closest('#chat-scroll')) return els.chatScroll;
+    return null;
+}
+
+// 先判断写入前是否贴底，执行 mutate（写内容），若原本贴底则跟随到底。
+function followIfAtBottom(scrollEl, mutate) {
+    if (!scrollEl) { mutate(); return; }
+    const stick = isAtBottom(scrollEl);
+    mutate();
+    if (stick) scrollEl.scrollTop = scrollEl.scrollHeight;
+}
+
 function scheduleRichRender(container, text, streaming = false) {
     if (!container) return;
     const value = typeof text === 'string' ? text : '';
     const timer = richRenderTimers.get(container);
+    const scrollEl = scrollParentForRich(container);
     if (!streaming) {
         if (timer) clearTimeout(timer);
         richRenderTimers.delete(container);
         richRenderLastText.set(container, value);
-        renderRichTextInto(container, value, false);
+        followIfAtBottom(scrollEl, () => renderRichTextInto(container, value, false));
         return;
     }
     if (richRenderLastText.get(container) === value) return;
@@ -3286,7 +3707,7 @@ function scheduleRichRender(container, text, streaming = false) {
     if (timer) clearTimeout(timer);
     richRenderTimers.set(container, setTimeout(() => {
         richRenderTimers.delete(container);
-        renderRichTextInto(container, richRenderLastText.get(container) || '', true);
+        followIfAtBottom(scrollEl, () => renderRichTextInto(container, richRenderLastText.get(container) || '', true));
     }, 60));
 }
 
@@ -3350,9 +3771,10 @@ function scheduleReasoningRender(panel, message) {
     if (!panel) return;
     const timer = reasoningTimers.get(panel);
     if (timer) clearTimeout(timer);
+    const scrollEl = scrollParentForRich(panel);
     reasoningTimers.set(panel, setTimeout(() => {
         reasoningTimers.delete(panel);
-        updateReasoningPanel(panel, message);
+        followIfAtBottom(scrollEl, () => updateReasoningPanel(panel, message));
     }, 60));
 }
 
@@ -3440,12 +3862,12 @@ function renderMessages() {
         item.appendChild(actions);
         els.chatScroll.appendChild(item);
     });
-    scrollToBottom();
+    // 不再自动滚到底部：保留用户当前滚动位置
     renderRail();
 }
 
 function startUserEdit(item, message, index) {
-    if (state.generating) return;
+    if (isConvGenerating(currentViewConvId())) return;
     const body = item.querySelector('.body');
     if (!body) return;
     const oldActions = item.querySelector('.msg-actions');
@@ -3536,10 +3958,6 @@ function startUserEdit(item, message, index) {
     autosizeEditor();
     textarea.focus();
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-}
-
-function scrollToBottom() {
-    els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
 }
 
 /* ===== 用户输入快速定位：右侧居中对称刻度 + 悬停居中列表面板 ===== */
@@ -3729,10 +4147,11 @@ function autosizeInput() {
 }
 
 function updateButtons() {
-    els.stopBtn.classList.toggle('hidden', !state.generating);
+    // 停止按钮只针对当前正在查看的会话；后台会话通过左侧亮点表示，不在此处显示停止
+    els.stopBtn.classList.toggle('hidden', !isConvGenerating(currentViewConvId()));
 }
 
-function handleSseEvent(raw, onDelta) {
+function handleSseEvent(raw, onDelta, onTimings) {
     const lines = raw.split(/\r?\n/);
     for (const line of lines) {
         if (!line || line.startsWith(':')) continue;
@@ -3754,12 +4173,20 @@ function handleSseEvent(raw, onDelta) {
             continue;
         }
 
+        // llama.cpp 在最后一帧 choices[0].finish_reason 里附带 timings（预填充/生成耗时），
+        // 提取给性能面板使用。位置不固定：可能在顶层，也可能在 choice 内。
+        const timings = chunk && (
+            chunk.timings ||
+            (chunk.choices && chunk.choices[0] && chunk.choices[0].timings)
+        );
+        if (timings && typeof timings === 'object' && onTimings) onTimings(timings);
+
         const delta = chunk && chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
         if (delta) onDelta(delta);
     }
 }
 
-async function readSse(response, onDelta) {
+async function readSse(response, onDelta, onTimings) {
     if (!response.body) throw new Error('响应没有可读数据流');
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
@@ -3775,11 +4202,11 @@ async function readSse(response, onDelta) {
             while ((index = buffer.indexOf('\n\n')) !== -1) {
                 const raw = buffer.slice(0, index);
                 buffer = buffer.slice(index + 2);
-                handleSseEvent(raw, onDelta);
+                handleSseEvent(raw, onDelta, onTimings);
             }
         }
         buffer += decoder.decode();
-        if (buffer.trim()) handleSseEvent(buffer, onDelta);
+        if (buffer.trim()) handleSseEvent(buffer, onDelta, onTimings);
     } finally {
         try {
             reader.releaseLock();
@@ -3790,10 +4217,13 @@ async function readSse(response, onDelta) {
 async function sendMessage(text, images) {
     const imageList = Array.isArray(images) ? images : [];
     const userText = String(text || '').trim();
-    if (state.generating || (!userText && !imageList.length)) return;
+    if (isConvGenerating(currentViewConvId()) || (!userText && !imageList.length)) return;
 
     const conv = ensureConversation();
     ensureMessageIds(conv);
+    // 发送前记录滚动状态：贴底则发送后跟随到底，否则保留用户当前位置
+    const wasAtBottom = isAtBottom(els.chatScroll);
+    const prevScrollTop = els.chatScroll ? els.chatScroll.scrollTop : 0;
     const userMessage = { id: makeId(), role: 'user', content: userText };
     if (imageList.length) userMessage.images = imageList;
     if (pendingQuoteStillPresent(els.promptInput, state.pendingMainQuote)) {
@@ -3816,6 +4246,12 @@ async function sendMessage(text, images) {
     renderWorkspaceTree();
     renderMessages();
     enterChatLayout();
+    // 重建后恢复滚动：贴底则跟到新消息，否则保持用户原来的阅读位置
+    if (wasAtBottom) {
+        els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
+    } else if (els.chatScroll) {
+        els.chatScroll.scrollTop = prevScrollTop;
+    }
 
     await runCompletion({
         conv,
@@ -3827,21 +4263,26 @@ async function sendMessage(text, images) {
 }
 
 async function runCompletion({ conv, assistantMessage, payloadMessages, targetIndex, followBottom }) {
-    const targetItem = targetIndex == null
-        ? els.chatScroll.lastElementChild
-        : els.chatScroll.querySelector('.msg[data-index="' + targetIndex + '"]');
-    const streamingBody = targetItem ? targetItem.querySelector('.body') : null;
-    const streamingText = streamingBody ? streamingBody.querySelector('.body-text') : null;
-    if (targetItem && !followBottom) {
-        targetItem.scrollIntoView({ block: 'center' });
+    const convId = conv.id;
+    const controller = new AbortController();
+    const toolParser = createToolLogParser(convId);
+    const task = {
+        convId,
+        controller,
+        conv,
+        assistantMessage,
+        targetIndex,
+        followBottom
+    };
+
+    // 生成中只在最初把视图滚到目标一次；之后每个 chunk 动态定位当前可见节点，
+    // 因为用户可能已经切到别的会话，那个会话的 DOM 与当前会话无关。
+    if (targetIndex != null && !followBottom && convId === currentViewConvId()) {
+        const item = els.chatScroll.querySelector('.msg[data-index="' + targetIndex + '"]');
+        if (item) item.scrollIntoView({ block: 'center' });
     }
 
-    const controller = new AbortController();
-    const toolParser = createToolLogParser(conv.id);
-    let reasoningPanel = null;
-    state.controller = controller;
-    state.generating = true;
-    updateButtons();
+    startGenerationTask(task);
 
     try {
         const response = await fetch(API_BASE + '/v1/chat/completions', {
@@ -3861,42 +4302,48 @@ async function runCompletion({ conv, assistantMessage, payloadMessages, targetIn
         }
 
         await readSse(response, delta => {
-            // LlamaTools 把工具执行过程放在 reasoning_content：既提取工具输入，也保留完整日志。
+            // reasoning 始终写入数据；只有当前正在看这个会话时才更新其 reasoning 面板
             if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length) {
                 toolParser.feed(delta.reasoning_content);
                 appendReasoning(assistantMessage, delta.reasoning_content);
-                if (streamingBody) {
-                    reasoningPanel = ensureStreamingReasoningPanel(streamingBody, assistantMessage);
-                    scheduleReasoningRender(reasoningPanel, assistantMessage);
+                const nodes = findStreamingNodes(task);
+                if (nodes && nodes.body) {
+                    const panel = ensureStreamingReasoningPanel(nodes.body, assistantMessage);
+                    scheduleReasoningRender(panel, assistantMessage);
                 }
             }
             if (typeof delta.content === 'string' && delta.content.length) {
                 assistantMessage.content += delta.content;
-                if (streamingText) scheduleRichRender(streamingText, assistantMessage.content, true);
-                if (followBottom) scrollToBottom();
+                const nodes = findStreamingNodes(task);
+                if (nodes && nodes.text) scheduleRichRender(nodes.text, assistantMessage.content, true);
+                // 不再自动滚到底部
             }
-        });
+        }, timings => perfCaptureTimings(timings));
     } catch (error) {
         const suffix = error.name === 'AbortError'
             ? '\n\n（已停止）'
             : '\n\n[错误] ' + error.message;
         assistantMessage.content += suffix;
-        if (streamingText) scheduleRichRender(streamingText, assistantMessage.content, false);
-        if (followBottom) scrollToBottom();
+        const nodes = findStreamingNodes(task);
+        if (nodes && nodes.text) scheduleRichRender(nodes.text, assistantMessage.content, false);
     } finally {
-        if (reasoningPanel) {
-            reasoningPanel.open = false;
-            updateReasoningPanel(reasoningPanel, assistantMessage);
+        // 折叠 reasoning 面板：如果当前正在看这个会话，折叠其实时面板；
+        // 否则没关系——重新切回时 renderMessages 会用 buildReasoningPanel(..., false) 默认折叠渲染。
+        const nodes = findStreamingNodes(task);
+        if (nodes && nodes.body) {
+            const panel = nodes.body.querySelector('.reasoning-panel');
+            if (panel) {
+                panel.open = false;
+                updateReasoningPanel(panel, assistantMessage);
+            }
         }
-        if (streamingText) scheduleRichRender(streamingText, assistantMessage.content, false);
+        if (nodes && nodes.text) scheduleRichRender(nodes.text, assistantMessage.content, false);
         toolParser.finish();
-        state.generating = false;
-        state.controller = null;
+        finishGenerationTask(convId);
         conv.updatedAt = Date.now();
         saveConversations();
-        renderWorkspaceTree();
-        updateButtons();
-        els.promptInput.focus();
+        // 只有当前正在看的会话才把焦点还给输入框，避免打断后台会话所在页面
+        if (convId === currentViewConvId()) els.promptInput.focus();
     }
 }
 
@@ -4063,12 +4510,13 @@ function initCommandPanel() {
 function submitFromInput() {
     const value = els.promptInput.value;
     const images = state.pendingImages.slice();
-    if (state.generating || (!value.trim() && !images.length)) return;
+    if (isConvGenerating(currentViewConvId()) || (!value.trim() && !images.length)) return;
     sendMessage(value, images);
 }
 
 els.stopBtn.addEventListener('click', () => {
-    if (state.controller) state.controller.abort();
+    // 只停止当前查看会话的生成，不影响后台其它会话
+    stopGenerationForConv(currentViewConvId());
 });
 
 els.promptInput.addEventListener('input', autosizeInput);
@@ -4336,6 +4784,8 @@ function initFilePreviewResizer() {
 
 function init() {
     initRichRenderer();
+    // 主题切换后重绘已渲染的流程图，让配色跟随主题
+    document.addEventListener('llama-theme-change', () => rerenderMermaidBlocks());
     autosizeInput();
     updateButtons();
     applyPreviewWidth(state.previewWidth);
@@ -4352,6 +4802,11 @@ function init() {
     for (const conv of state.conversations) ensureMessageIds(conv);
     if (state.tempConversation) ensureMessageIds(state.tempConversation);
     saveConversations();
+
+    // 兼容旧数据：把历史 WebP 图片异步转成 llama.cpp 可解码的 JPEG；完成后重渲染一次。
+    migrateLegacyWebpImages().then(changed => {
+        if (changed) renderMessages();
+    });
 
     renderWorkspaceTree();
     renderToolLogs(false);

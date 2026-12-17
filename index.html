@@ -705,6 +705,41 @@
     font-size: 10.5px; color: var(--muted-3);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
+  .perf-extras {
+    margin-top: 12px; padding-top: 10px;
+    border-top: 1px dashed var(--w-12);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .perf-extras-title {
+    font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
+    color: var(--muted-3); padding: 0 2px 2px;
+  }
+  .perf-extra-card.is-error { border-color: rgba(239, 71, 111, .45); }
+  .perf-kv-body { display: flex; align-items: center; gap: 14px; padding: 2px 0; }
+  .perf-kv-pie {
+    --pct: 0deg;
+    width: 74px; height: 74px; flex: none; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: conic-gradient(#a78bfa var(--pct), var(--w-08) 0deg);
+    box-shadow: 0 0 12px rgba(167, 139, 250, .25);
+    transition: background .3s ease;
+  }
+  .perf-kv-pie-hole {
+    width: 54px; height: 54px; border-radius: 50%;
+    background: var(--input-bg, #1B1E22);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .perf-kv-pie-value {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 14px; font-weight: 700; color: var(--text-1);
+  }
+  .perf-kv-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .perf-kv-line { display: flex; align-items: baseline; gap: 8px; font-size: 11px; }
+  .perf-kv-label { color: var(--muted-3); min-width: 28px; }
+  .perf-kv-num {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    color: var(--text-2); font-weight: 600;
+  }
   .perf-errors {
     margin-top: 8px; display: flex; flex-direction: column; gap: 6px;
   }
@@ -839,6 +874,29 @@
   }
   .rich-text pre:hover .code-copy-btn,
   .code-copy-btn:focus-visible { opacity: 1; }
+  /* Mermaid 流程图：SVG 自适应宽度，可横向滚动，居中 */
+  .mermaid-block {
+    position: relative; margin: .6em 0; padding: 12px 10px;
+    border: 1px solid var(--w-10); border-radius: 10px;
+    background: var(--w-04, var(--w-05)); overflow-x: auto;
+    text-align: center;
+  }
+  .mermaid-block svg {
+    display: block; margin: 0 auto; max-width: 100%; height: auto;
+  }
+  /* 关键：mermaid 按固定字号计算 foreignObject 高度；这里强制覆盖气泡继承来的
+     500 字重与 1.7 行高，否则多行中文会超出容器被裁掉（第二行只露上半截）。 */
+  .mermaid-block,
+  .mermaid-block svg foreignObject,
+  .mermaid-block .nodeLabel,
+  .mermaid-block .edgeLabel,
+  .mermaid-block .label {
+    font-family: Arial, "Microsoft YaHei", sans-serif !important;
+    font-size: 14px !important;
+    font-weight: 400 !important;
+    line-height: 1.2 !important;
+    text-shadow: none !important;
+  }
   .rich-text table {
     width: 100%; border-collapse: collapse; margin: .6em 0;
     display: block; overflow-x: auto; font-size: .95em;
@@ -899,6 +957,21 @@
   }
   .conv-item .conv-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .conv-item .conv-time { margin-left: auto; flex-shrink: 0; font-size: 11px; color: var(--muted-3); }
+  /* 后台生成亮点：正在生成的会话显示一个呼吸小点 */
+  .conv-gen-dot {
+    flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%;
+    margin-left: 4px; background: #4ade80;
+    box-shadow: 0 0 0 3px rgba(74, 222, 128, .18), 0 0 8px rgba(74, 222, 128, .7);
+    animation: conv-gen-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes conv-gen-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: .4; transform: scale(.7); }
+  }
+  .conv-item.generating .conv-title { color: var(--text-1); }
+  @media (prefers-reduced-motion: reduce) {
+    .conv-gen-dot { animation: none; }
+  }
   .conv-item.dragging { opacity: .45; }
   .more-conversations {
     width: 244px; flex: 0 0 auto;
@@ -1105,7 +1178,7 @@
   }
   html.temp-mode[data-theme] .msg .body,
   html.temp-mode[data-theme] .msg.user .body {
-    background: rgba(30, 33, 38, .60);
+    background-color: rgba(30, 33, 38, .60);
     border-color: rgba(255, 255, 255, .10);
   }
   html.temp-mode[data-theme] .prompt-box {
@@ -1336,12 +1409,38 @@
   .msg { max-width: 100%; display: flex; flex-direction: column; gap: 6px; }
   .msg .role { font-size: 12px; color: var(--muted-2); letter-spacing: .5px; }
   .msg .body {
+    position: relative;
     padding: 12px 16px; border-radius: 16px;
     font-size: 14.5px; line-height: 1.7;
     white-space: pre-wrap; word-break: break-word;
     background: var(--w-06);
     border: 1px solid var(--w-07);
+    /* 磨砂玻璃：模糊背后壁纸 + 斜向高光 + 内高光/外柔阴影。
+       只用 background-image 叠高光，不覆盖 background-color，兼容 temp-mode 的主题覆盖。 */
+    backdrop-filter: blur(14px) saturate(135%);
+    -webkit-backdrop-filter: blur(14px) saturate(135%);
+    background-image: linear-gradient(135deg,
+      rgba(255, 255, 255, .09) 0%,
+      rgba(255, 255, 255, .02) 42%,
+      rgba(255, 255, 255, 0) 70%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .13),
+      inset 0 -1px 0 rgba(0, 0, 0, .05),
+      0 4px 18px rgba(0, 0, 0, .10);
   }
+  /* 表面颗粒：和 temp-bg 同一套 fractalNoise 纹理，overlay 融入底色。
+     独立伪元素铺满气泡、不拦截鼠标；z-index 压在文字之下，不干扰阅读。 */
+  .msg .body::after {
+    content: ""; position: absolute; inset: 0;
+    border-radius: inherit; pointer-events: none;
+    z-index: 0;
+    opacity: .18; mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2' intercept='-0.5'/%3E%3CfeFuncG type='linear' slope='2' intercept='-0.5'/%3E%3CfeFuncB type='linear' slope='2' intercept='-0.5'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+  /* 内容层压在颗粒之上，保证文字/图片/思考面板清晰，不被纹理覆盖 */
+  .msg .body > .body-text,
+  .msg .body > .message-images,
+  .msg .body > .reasoning-panel { position: relative; z-index: 1; }
   .msg .body .body-text.rich-text { white-space: normal; }
   .side-msg-body.rich-text { white-space: normal; }
   .reasoning-panel {
@@ -1376,7 +1475,18 @@
   .reasoning-body::-webkit-scrollbar { width: 6px; height: 6px; }
   .reasoning-body::-webkit-scrollbar-thumb { background: var(--w-30); border-radius: 3px; }
   .msg.user { align-self: flex-end; align-items: flex-end; }
-  .msg.user .body { background: var(--indigo-22); border-color: var(--indigo-line-soft); }
+  .msg.user .body {
+    background: var(--indigo-22);
+    border-color: var(--indigo-line-soft);
+    background-image: linear-gradient(135deg,
+      rgba(255, 255, 255, .12) 0%,
+      rgba(255, 255, 255, .03) 45%,
+      rgba(255, 255, 255, 0) 72%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .16),
+      inset 0 -1px 0 rgba(0, 0, 0, .06),
+      0 4px 18px rgba(0, 0, 0, .12);
+  }
   .msg.assistant { align-self: stretch; }
   .msg .body-text { white-space: pre-wrap; word-break: break-word; }
   .message-images {
@@ -1632,7 +1742,7 @@
 <link rel="stylesheet" data-theme-css="night" href="themes/theme-night.css">
 <link rel="stylesheet" data-theme-css="day" href="themes/theme-day.css" disabled>
 <link rel="stylesheet" data-theme-css="colorful" href="themes/theme-colorful.css" disabled>
-
+<link rel="stylesheet" data-theme-css="test" href="themes/theme-test.css" disabled>
 <link rel="stylesheet" data-theme-css="soda" href="themes/theme-soda.css" disabled>
 <!-- 数学公式样式 -->
 <link rel="stylesheet" href="./vendor/rich/katex.min.css">
@@ -1888,6 +1998,61 @@
             </div>
             <div class="perf-meta" id="perf-meta">未连接到采集器</div>
             <div class="perf-grid" id="perf-grid"></div>
+            <div class="perf-extras" id="perf-extras">
+              <div class="perf-extras-title">llama.cpp 引擎指标</div>
+
+              <div class="perf-card perf-extra-card" id="perf-prefill-time-card">
+                <div class="perf-card-head">
+                  <span class="perf-dot" style="--c:#ffd166"></span>
+                  <span class="perf-name">预填充耗时</span>
+                  <span class="perf-key">prefill_ms</span>
+                </div>
+                <div class="perf-value-row">
+                  <span class="perf-value" id="perf-prefill-time-value">—</span>
+                  <span class="perf-unit">ms</span>
+                  <span class="perf-pct" id="perf-prefill-time-pct"></span>
+                </div>
+                <div class="perf-sub" id="perf-prefill-time-sub">等待一次生成完成…</div>
+              </div>
+
+              <div class="perf-card perf-extra-card" id="perf-prefill-progress-card">
+                <div class="perf-card-head">
+                  <span class="perf-dot" style="--c:#06d6a0"></span>
+                  <span class="perf-name">预填充进度</span>
+                  <span class="perf-key">prefill_progress</span>
+                </div>
+                <div class="perf-value-row">
+                  <span class="perf-value" id="perf-prefill-progress-value">—</span>
+                  <span class="perf-unit">%</span>
+                  <span class="perf-pct" id="perf-prefill-progress-pct"></span>
+                </div>
+                <div class="perf-bar">
+                  <div class="perf-bar-fill" id="perf-prefill-progress-fill" style="background:#06d6a0;background:linear-gradient(90deg,color-mix(in srgb,#06d6a0 45%,transparent),#06d6a0);box-shadow:0 0 10px #06d6a0"></div>
+                </div>
+                <div class="perf-sub" id="perf-prefill-progress-sub">等待 /slots 数据…</div>
+              </div>
+
+              <div class="perf-card perf-extra-card perf-kv-card" id="perf-kv-card">
+                <div class="perf-card-head">
+                  <span class="perf-dot" style="--c:#a78bfa"></span>
+                  <span class="perf-name">KV 上下文缓存占比</span>
+                  <span class="perf-key">kv_used/n_ctx</span>
+                </div>
+                <div class="perf-kv-body">
+                  <div class="perf-kv-pie" id="perf-kv-pie">
+                    <div class="perf-kv-pie-hole">
+                      <span class="perf-kv-pie-value" id="perf-kv-pie-value">—</span>
+                    </div>
+                  </div>
+                  <div class="perf-kv-info">
+                    <div class="perf-kv-line"><span class="perf-kv-label">已用</span><span class="perf-kv-num" id="perf-kv-used">—</span></div>
+                    <div class="perf-kv-line"><span class="perf-kv-label">总量</span><span class="perf-kv-num" id="perf-kv-total">—</span></div>
+                    <div class="perf-kv-line"><span class="perf-kv-label">状态</span><span class="perf-kv-num" id="perf-kv-state">—</span></div>
+                  </div>
+                </div>
+                <div class="perf-sub" id="perf-kv-sub">等待 /slots 数据…</div>
+              </div>
+            </div>
             <div class="perf-errors" id="perf-errors"></div>
           </div>
         </div>
@@ -1956,6 +2121,8 @@
 <script src="./vendor/rich/purify.min.js"></script>
 <script src="./vendor/rich/katex.min.js"></script>
 <script src="./vendor/rich/texmath.js"></script>
+<!-- Mermaid 流程图：本地 UMD 构建，离线可用 -->
+<script src="./vendor/rich/mermaid.min.js"></script>
 <!-- 代码预览语法高亮：本地 Prism，离线可用 -->
 <script src="./vendor/prism/prism-bundle.js"></script>
 <!-- [STAGE C] 聊天逻辑：阶段 C 只实现普通消息流、停止与会话存储 -->

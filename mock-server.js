@@ -42,6 +42,8 @@ const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 8091;
 const UPSTREAM = String(process.env.UPSTREAM || 'real').toLowerCase() === 'mock' ? 'mock' : 'real';
 const LLAMA_TOOLS_API = process.env.LLAMA_TOOLS_API || 'http://127.0.0.1:8090';
+const LLAMA_WEB_API = process.env.LLAMA_WEB_API || 'http://127.0.0.1:8080';
+let mockSlotsTick = 0;
 const KEEPALIVE_MS = 1500;
 const CHUNK_SIZE = 5;
 const CHUNK_DELAY_MS = 45;
@@ -197,6 +199,33 @@ function jsonCompletion(model, content, reasoningContent) {
         }
     };
 }
+
+// 性能面板新增指标：把 llama.cpp 的 /slots 以同源接口透出，避开 CORS。
+// real 模式直接代理 8080；mock 模式合成一个 slot，便于离线验证 UI。
+app.get('/api/perf/slots', async (req, res) => {
+    if (UPSTREAM === 'real') {
+        try {
+            const upstream = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(3000) });
+            if (!upstream.ok) throw new Error('HTTP ' + upstream.status);
+            const json = await upstream.json();
+            return res.json(json);
+        } catch (error) {
+            return res.status(502).json({ error: { message: 'slots upstream unavailable', detail: error.message } });
+        }
+    }
+    mockSlotsTick++;
+    const nCtx = 65536;
+    const nPrompt = 4096 + (mockSlotsTick * 731) % 49152;
+    const nProcessed = Math.round(nPrompt * (0.3 + (mockSlotsTick * 7 % 65) / 100));
+    return res.json([{
+        id: 0,
+        n_ctx: nCtx,
+        is_processing: true,
+        n_prompt_tokens: nPrompt,
+        n_prompt_tokens_processed: nProcessed,
+        n_prompt_tokens_cache: Math.round(nPrompt * 0.6)
+    }]);
+});
 
 app.get('/health', (req, res) => {
     res.json({
