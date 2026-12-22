@@ -28,7 +28,7 @@ const MODEL_OPTIONS = [
 // “+”面板里的占位入口：具体逻辑后续再接。
 const COMMAND_OPTIONS = [
     {
-        id: 'expert', label: '专家', hint: '选择系统提示词（即将开放）',
+        id: 'expert', label: '专家', hint: '为本次对话选择专家（系统提示词）',
         icon: '<circle cx="12" cy="8" r="3.2"/><path d="M5.5 20a6.5 6.5 0 0 1 13 0"/>'
     },
     {
@@ -110,10 +110,13 @@ const els = {
     filePreviewClose: $('file-preview-close'),
     filePreviewResizer: $('file-preview-resizer'),
     filePreviewBadge: $('file-preview-badge'),
+    sidebarTabBuddy: $('sidebar-tab-buddy'),
     sidebarTabFile: $('sidebar-tab-file'),
     sidebarTabChat: $('sidebar-tab-chat'),
     sidebarTabPerf: $('sidebar-tab-perf'),
     sidebarTabTools: $('sidebar-tab-tools'),
+    fileSidebarContentBuddy: $('file-sidebar-content-buddy'),
+    buddyCanvas: $('buddy-canvas'),
     fileSidebarContentFile: $('file-sidebar-content-file'),
     fileSidebarContentChat: $('file-sidebar-content-chat'),
     fileSidebarContentPerf: $('file-sidebar-content-perf'),
@@ -121,6 +124,9 @@ const els = {
     toolLogPanel: $('tool-log-panel'),
     perfStatus: $('perf-status'),
     perfStatusText: $('perf-status-text'),
+    connDotMain: $('conn-dot-main'),
+    connDotModel: $('conn-dot-model'),
+    connStatusText: $('conn-status-text'),
     perfMeta: $('perf-meta'),
     perfGrid: $('perf-grid'),
     perfErrors: $('perf-errors'),
@@ -136,6 +142,24 @@ const els = {
     settingsGeneralBtn: $('settings-general-btn'),
     settingsThemeToggle: $('settings-theme-toggle'),
     themeSubmenu: $('theme-submenu'),
+    settingsOverlay: $('settings-overlay'),
+    settingsModal: $('settings-modal'),
+    settingsModalClose: $('settings-modal-close'),
+    settingsNav: $('settings-nav'),
+    settingsThemeGrid: $('settings-theme-grid'),
+    storageSummary: $('storage-summary'),
+    storageTable: $('storage-table'),
+    storageExportBtn: $('storage-export-btn'),
+    storageClearBtn: $('storage-clear-btn'),
+    expertList: $('expert-list'),
+    expertEditor: $('expert-editor'),
+    expertEditorTitle: $('expert-editor-title'),
+    expertName: $('expert-name'),
+    expertDesc: $('expert-desc'),
+    expertPrompt: $('expert-prompt'),
+    expertNewBtn: $('expert-new-btn'),
+    expertSaveBtn: $('expert-save-btn'),
+    expertCancelBtn: $('expert-cancel-btn'),
     heroTitle: $('hero-title'),
     heroTempNote: $('hero-temp-note'),
     exportBtn: $('export-conversation-btn'),
@@ -253,12 +277,18 @@ const state = {
     expandedFolders: new Set(Array.isArray(savedUi.expandedFolders) ? savedUi.expandedFolders : ['none']),
     showAllConversations: new Set(Array.isArray(savedUi.showAllConversations) ? savedUi.showAllConversations : []),
     activeId: typeof savedUi.activeId === 'string' ? savedUi.activeId : null,
+    // 每个会话的聊天滚动位置（刷新/切换后恢复）。仅记录，不参与自动跟随。
+    scrollPositions: (savedUi.scrollPositions && typeof savedUi.scrollPositions === 'object' && !Array.isArray(savedUi.scrollPositions))
+        ? savedUi.scrollPositions : {},
+    pendingScrollRestore: null, // 下次 renderMessages 完成后要恢复到的 scrollTop（仅刷新/切换时设置）
     // 后台生成：每个会话一个独立任务，切换/新建不再中断后端
     generations: new Map(), // convId -> { controller, conv, assistantMessage, targetIndex, followBottom, finished }
 
     workspaceSearchOpen: false,
     workspaceMenuOpen: false,
     themeMenuOpen: false,
+    settingsOpen: false,
+    settingsSection: 'general',
     modelMenuOpen: false,
     commandPanelOpen: false,
     tempMode: false,
@@ -272,7 +302,7 @@ const state = {
     pendingImages: [],
     regenMenuOpen: false,
     regenMessageIndex: null,
-    sidebarTab: ['file', 'chat', 'perf', 'tools'].includes(savedUi.sidebarTab) ? savedUi.sidebarTab : 'file',
+    sidebarTab: ['buddy', 'file', 'chat', 'perf', 'tools'].includes(savedUi.sidebarTab) ? savedUi.sidebarTab : 'file',
     sidebarChat: { messages: [] },
     sidebarChatController: null,
     sidebarChatContextEnabled: true,
@@ -310,7 +340,8 @@ function saveUiState() {
             showAllConversations: Array.from(state.showAllConversations),
             activeId: state.activeId,
             sidebarTab: state.sidebarTab,
-            sidebarUserCollapsed: state.sidebarUserCollapsed
+            sidebarUserCollapsed: state.sidebarUserCollapsed,
+            scrollPositions: state.scrollPositions
         }));
     } catch { }
 }
@@ -444,6 +475,7 @@ function ensureConversation() {
         id: makeId(),
         title: '新对话',
         messages: [],
+        expertId: 'general',
         folderId: state.viewMode === 'grouped' && state.activeFolderId !== 'none'
             ? state.activeFolderId
             : null,
@@ -684,34 +716,124 @@ function initSidebarAutoCollapse() {
     updateSidebarAutoCollapse();
 }
 
+/* ===== 右侧边栏：伙伴像素表情（通过 BuddyExpressions 接口，主程序不含任何图案数据） ===== */
+
+let buddyBlinkTimer = null;
+
+// 当前表情对象：全部来自表达式模块，本文件不硬编码任何图案。
+function currentBuddyExpr() {
+    const api = window.BuddyExpressions;
+    if (!api) return null;
+    return api.get(api.current());
+}
+
+// 把表情的某一帧画到 canvas。frameName 缺省为 'open'。
+function renderBuddyCanvas(frameName) {
+    const canvas = els.buddyCanvas;
+    if (!canvas) return;
+    const expr = currentBuddyExpr();
+    if (!expr) return;
+    const grid = expr.frames[frameName] || expr.frames.open;
+    const ctx = canvas.getContext('2d');
+    const rows = grid.length, cols = grid[0].length;
+    if (canvas.width !== cols) canvas.width = cols;
+    if (canvas.height !== rows) canvas.height = rows;
+    ctx.clearRect(0, 0, cols, rows);
+    for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+            const color = expr.palette[grid[r][c]];
+            if (!color) continue;
+            ctx.fillStyle = color;
+            ctx.fillRect(c, r, 1, 1);
+        }
+    }
+    const caption = $('buddy-caption');
+    if (caption) caption.textContent = '伙伴 · ' + expr.name;
+}
+
+// 表情选择按钮：手动切换（将来 AI 选择时只需调用 selectBuddyExpression(id)）。
+function renderBuddyPicker() {
+    const picker = $('buddy-picker');
+    const api = window.BuddyExpressions;
+    if (!picker || !api) return;
+    picker.innerHTML = '';
+    const current = api.current();
+    for (const item of api.list()) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'buddy-picker-btn' + (item.id === current ? ' active' : '');
+        btn.dataset.exprId = item.id;
+        btn.textContent = item.name;
+        btn.addEventListener('click', event => {
+            event.stopPropagation();
+            selectBuddyExpression(item.id);
+        });
+        picker.appendChild(btn);
+    }
+}
+
+function selectBuddyExpression(id) {
+    const api = window.BuddyExpressions;
+    if (!api || !api.select(id)) return;
+    renderBuddyPicker();
+    renderBuddyCanvas('open');
+}
+
+// 眨眼动画：若当前表情含 blink 帧，随机间隔切到 blink 帧，短暂保持后回到 open。
+function scheduleBuddyBlink() {
+    if (buddyBlinkTimer) clearTimeout(buddyBlinkTimer);
+    const delay = 2200 + Math.random() * 3200;
+    buddyBlinkTimer = setTimeout(() => {
+        const expr = currentBuddyExpr();
+        if (state.sidebarTab === 'buddy' && state.previewOpen && expr && expr.frames.blink) {
+            renderBuddyCanvas('blink');
+            setTimeout(() => {
+                if (state.sidebarTab === 'buddy') renderBuddyCanvas('open');
+            }, 140);
+        }
+        scheduleBuddyBlink();
+    }, delay);
+}
+
 /* ===== 右侧边栏：文件 / 临时对话标签与旁问会话 ===== */
 
 function setSidebarTab(tab) {
-    if (tab !== 'file' && tab !== 'chat' && tab !== 'perf' && tab !== 'tools') return;
+    const TABS = ['buddy', 'file', 'chat', 'perf', 'tools'];
+    if (!TABS.includes(tab)) return;
     state.sidebarTab = tab;
-    if (!els.sidebarTabFile || !els.sidebarTabChat || !els.sidebarTabPerf || !els.sidebarTabTools) return;
-    const isFile = tab === 'file';
-    const isChat = tab === 'chat';
-    const isPerf = tab === 'perf';
-    const isTools = tab === 'tools';
-    els.sidebarTabFile.classList.toggle('active', isFile);
-    els.sidebarTabChat.classList.toggle('active', isChat);
-    els.sidebarTabPerf.classList.toggle('active', isPerf);
-    els.sidebarTabTools.classList.toggle('active', isTools);
-    els.sidebarTabFile.setAttribute('aria-selected', isFile ? 'true' : 'false');
-    els.sidebarTabChat.setAttribute('aria-selected', isChat ? 'true' : 'false');
-    els.sidebarTabPerf.setAttribute('aria-selected', isPerf ? 'true' : 'false');
-    els.sidebarTabTools.setAttribute('aria-selected', isTools ? 'true' : 'false');
-    if (els.fileSidebarContentFile) els.fileSidebarContentFile.classList.toggle('hidden', !isFile);
-    if (els.fileSidebarContentChat) els.fileSidebarContentChat.classList.toggle('hidden', !isChat);
-    if (els.fileSidebarContentPerf) els.fileSidebarContentPerf.classList.toggle('hidden', !isPerf);
-    if (els.fileSidebarContentTools) els.fileSidebarContentTools.classList.toggle('hidden', !isTools);
-    if (isChat) {
+    const tabEls = {
+        buddy: els.sidebarTabBuddy,
+        file: els.sidebarTabFile,
+        chat: els.sidebarTabChat,
+        perf: els.sidebarTabPerf,
+        tools: els.sidebarTabTools
+    };
+    const contentEls = {
+        buddy: els.fileSidebarContentBuddy,
+        file: els.fileSidebarContentFile,
+        chat: els.fileSidebarContentChat,
+        perf: els.fileSidebarContentPerf,
+        tools: els.fileSidebarContentTools
+    };
+    for (const name of TABS) {
+        if (tabEls[name]) {
+            const active = name === tab;
+            tabEls[name].classList.toggle('active', active);
+            tabEls[name].setAttribute('aria-selected', active ? 'true' : 'false');
+        }
+        if (contentEls[name]) contentEls[name].classList.toggle('hidden', name !== tab);
+    }
+    if (tab === 'buddy') {
+        renderBuddyPicker();
+        renderBuddyCanvas('open');
+        scheduleBuddyBlink();
+    }
+    if (tab === 'chat') {
         updateSideChatContextChip();
         renderSideChatMessages();
         if (els.sideChatInput) els.sideChatInput.focus();
     }
-    if (isTools) renderToolLogs(true);
+    if (tab === 'tools') renderToolLogs(true);
     syncPerfPolling();
     saveUiState();
 }
@@ -1010,6 +1132,7 @@ async function sendSideChat() {
     if (!els.sideChatInput || state.sidebarChatController) return;
     const text = String(els.sideChatInput.value || '').trim();
     if (!text) return;
+    if (warnIfOffline()) return; // 模型未连接且用户取消发送时中止
 
     // 发送前记录滚动状态：贴底则发送后跟随，否则保留用户当前位置
     const wasAtBottom = isAtBottom(els.sideChatMessages);
@@ -1470,8 +1593,71 @@ function initPerfMonitor() {
     syncPerfPolling();
 }
 
+/* ===== 后端连接状态：轮询网关 /health 的 model_ok，前端两处指示 ===== */
+const CONN_CHECK_MS = 5000;
+let connState = 'checking'; // 'checking' | 'ok' | 'offline'
+
+function applyConnState(state) {
+    connState = state;
+    const dots = [els.connDotMain, els.connDotModel].filter(Boolean);
+    dots.forEach(d => {
+        d.classList.remove('ok', 'offline', 'checking');
+        d.classList.add(state);
+    });
+    if (els.connDotMain) {
+        els.connDotMain.title = state === 'ok' ? '模型已连接' : state === 'offline' ? '模型未连接' : '正在检查连接…';
+    }
+    if (els.connDotModel) {
+        els.connDotModel.title = state === 'ok' ? '模型已连接' : state === 'offline' ? '模型未连接' : '正在检查连接…';
+    }
+    if (els.connStatusText) {
+        els.connStatusText.classList.toggle('offline', state === 'offline');
+        els.connStatusText.classList.toggle('ok', state === 'ok');
+        els.connStatusText.textContent = state === 'ok' ? '模型已连接'
+            : state === 'offline' ? '未连接 · 模型服务不可用'
+                : '正在检查连接…';
+    }
+}
+
+async function checkConnection() {
+    const healthUrl = (API_BASE ? API_BASE : '') + '/health';
+    try {
+        const response = await fetch(healthUrl, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+        if (!response.ok) { applyConnState('offline'); return; }
+        const data = await response.json();
+        // model_ok 由网关探测真实模型得出；老网关没有该字段时按"网关活着=在线"兼容。
+        applyConnState(data.model_ok === false ? 'offline' : 'ok');
+    } catch {
+        applyConnState('offline');
+    }
+}
+
+function initConnectionMonitor() {
+    applyConnState('checking');
+    checkConnection();
+    setInterval(() => {
+        if (!document.hidden) checkConnection();
+    }, CONN_CHECK_MS);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) checkConnection();
+    });
+}
+
+// 发送前若确认离线，给出明确提示（不禁用发送，用户可继续编辑）。
+function warnIfOffline() {
+    if (connState !== 'offline') return false;
+    if (window.confirm('模型当前未连接，消息可能发送失败。仍要发送吗？')) return false;
+    return true;
+}
+
 function initSidebarTabs() {
     if (!els.sidebarTabFile || !els.sidebarTabChat || !els.sidebarTabPerf || !els.sidebarTabTools) return;
+    if (els.sidebarTabBuddy) {
+        els.sidebarTabBuddy.addEventListener('click', event => {
+            event.stopPropagation();
+            setSidebarTab('buddy');
+        });
+    }
     els.sidebarTabFile.addEventListener('click', event => {
         event.stopPropagation();
         setSidebarTab('file');
@@ -1697,6 +1883,15 @@ function initSelectionMenu() {
     });
     if (els.chatScroll) {
         els.chatScroll.addEventListener('scroll', closeSelectionMenu, { passive: true });
+        // 记录当前会话的滚动位置（刷新/切换后恢复）。节流写存储，避免高频 scroll 卡顿。
+        let scrollSaveTimer = null;
+        els.chatScroll.addEventListener('scroll', () => {
+            const convId = currentViewConvId();
+            if (!convId) return;
+            state.scrollPositions[convId] = els.chatScroll.scrollTop;
+            if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+            scrollSaveTimer = setTimeout(() => { scrollSaveTimer = null; saveUiState(); }, 250);
+        }, { passive: true });
     }
 }
 
@@ -2855,10 +3050,16 @@ function commitNewFolder() {
 }
 
 function switchConversation(id) {
+    // 切走前记录旧会话的滚动位置（在退出 tempMode 之前，否则 activeId 会先被改掉）
+    const prevId = currentViewConvId();
+    if (prevId && els.chatScroll) state.scrollPositions[prevId] = els.chatScroll.scrollTop;
     if (state.tempMode) exitTempMode();
     state.activeId = id;
     saveConversations();
     saveUiState();
+    // 切回时恢复目标会话上次的滚动位置
+    const savedTop = state.scrollPositions[id];
+    if (Number.isFinite(savedTop) && savedTop > 0) state.pendingScrollRestore = savedTop;
     renderWorkspaceTree();
     renderToolLogs(false);
     const conv = getActiveConversation();
@@ -3319,9 +3520,25 @@ function toApiMessage(message) {
 
 function buildPayloadMessages(messages, uptoIndex) {
     const source = uptoIndex == null ? messages : messages.slice(0, uptoIndex);
-    return source
+    const payload = source
         .filter(message => message.role === 'user' || (typeof message.content === 'string' && message.content.length))
         .map(toApiMessage);
+    // 注入当前专家的系统提示词（作为开头唯一的 system 消息）。
+    // 8090 网关会把余额/压缩提示合并进这条 system，故此处只放专家提示词本身。
+    const expertPrompt = getCurrentExpertPrompt();
+    if (expertPrompt) payload.unshift({ role: 'system', content: expertPrompt });
+    return payload;
+}
+
+// 取"当前会话"绑定的专家系统提示词（每个对话专有，不是全局）。
+// 无专家模块、会话无绑定或提示词为空时返回空串（不注入 system）。
+function getCurrentExpertPrompt() {
+    const api = window.LlamaExperts;
+    if (!api) return '';
+    const conv = getActiveConversation();
+    const expertId = (conv && conv.expertId) || 'general';
+    const expert = api.get(expertId) || api.get('general');
+    return expert && typeof expert.prompt === 'string' ? expert.prompt.trim() : '';
 }
 
 async function copyTextToClipboard(text, button) {
@@ -3400,6 +3617,7 @@ function initRegenMenu() {
 
 function regenerateAssistant(index, option) {
     if (isConvGenerating(currentViewConvId()) || index == null || !REGEN_INSTRUCTIONS[option]) return;
+    if (warnIfOffline()) return; // 模型未连接且用户取消发送时中止
     const conv = getActiveConversation();
     if (!conv) return;
     const target = conv.messages[index];
@@ -3427,6 +3645,7 @@ function regenerateAfterEdit(userIndex) {
         renderMessages();
         return;
     }
+    if (warnIfOffline()) return; // 模型未连接且用户取消发送时中止
     const conv = getActiveConversation();
     if (!conv || !conv.messages[userIndex] || conv.messages[userIndex].role !== 'user') {
         renderMessages();
@@ -3736,8 +3955,9 @@ function summarizeReasoning(raw) {
 
 function buildReasoningPanel(message, streaming = false) {
     const details = document.createElement('details');
-    details.className = 'reasoning-panel';
-    details.open = !!streaming;
+    details.className = 'reasoning-panel' + (streaming ? ' is-active' : '');
+    // 执行过程默认折叠，不因流式生成而自动展开；用户需要时再手动点开。
+    details.open = false;
 
     const summary = document.createElement('summary');
     summary.className = 'reasoning-summary';
@@ -3763,7 +3983,9 @@ function updateReasoningPanel(panel, message) {
     if (!panel) return;
     const body = panel.querySelector('.reasoning-body');
     const meta = panel.querySelector('.reasoning-summary-meta');
-    if (body) body.textContent = message.reasoning || '';
+    // 面板内部滚动也用智能跟随：用户贴着底部时随新日志滚到底，
+    // 向上翻看历史时不打断（用 reasoning-body 自身的 atBottom 判断）。
+    if (body) followIfAtBottom(body, () => { body.textContent = message.reasoning || ''; });
     if (meta) meta.textContent = summarizeReasoning(message.reasoning);
 }
 
@@ -3864,6 +4086,18 @@ function renderMessages() {
     });
     // 不再自动滚到底部：保留用户当前滚动位置
     renderRail();
+    // 恢复本次渲染前登记的滚动位置（刷新/切换会话时设置；发送等场景为 null，交给各自的跟随逻辑）
+    if (state.pendingScrollRestore != null) {
+        const target = state.pendingScrollRestore;
+        state.pendingScrollRestore = null;
+        // 用 rAF 等布局稳定后再设，避免富文本渲染改变高度导致位置偏差
+        requestAnimationFrame(() => {
+            if (els.chatScroll && Number.isFinite(target)) {
+                els.chatScroll.scrollTop = Math.max(0, Math.min(target, els.chatScroll.scrollHeight));
+            }
+            saveUiState();
+        });
+    }
 }
 
 function startUserEdit(item, message, index) {
@@ -4218,6 +4452,7 @@ async function sendMessage(text, images) {
     const imageList = Array.isArray(images) ? images : [];
     const userText = String(text || '').trim();
     if (isConvGenerating(currentViewConvId()) || (!userText && !imageList.length)) return;
+    if (warnIfOffline()) return; // 模型未连接且用户取消发送时中止
 
     const conv = ensureConversation();
     ensureMessageIds(conv);
@@ -4327,13 +4562,16 @@ async function runCompletion({ conv, assistantMessage, payloadMessages, targetIn
         const nodes = findStreamingNodes(task);
         if (nodes && nodes.text) scheduleRichRender(nodes.text, assistantMessage.content, false);
     } finally {
-        // 折叠 reasoning 面板：如果当前正在看这个会话，折叠其实时面板；
-        // 否则没关系——重新切回时 renderMessages 会用 buildReasoningPanel(..., false) 默认折叠渲染。
+        // 生成结束：确保 reasoning 面板折叠、停止扫光动画，并把标题从"进行中"改回"执行过程"。
+        // 面板默认就是折叠的，这里主要处理用户中途展开过的情况。
         const nodes = findStreamingNodes(task);
         if (nodes && nodes.body) {
             const panel = nodes.body.querySelector('.reasoning-panel');
             if (panel) {
                 panel.open = false;
+                panel.classList.remove('is-active');
+                const title = panel.querySelector('.reasoning-summary-title');
+                if (title) title.textContent = '执行过程';
                 updateReasoningPanel(panel, assistantMessage);
             }
         }
@@ -4432,6 +4670,7 @@ function initModelSelect() {
 
 function renderCommandPanel() {
     if (!els.commandPanel) return;
+    els.commandPanel.classList.remove('expert-mode');
     els.commandPanel.innerHTML = '';
     for (const cmd of COMMAND_OPTIONS) {
         const btn = document.createElement('button');
@@ -4457,8 +4696,65 @@ function renderCommandPanel() {
         label.textContent = cmd.label;
         btn.appendChild(svg);
         btn.appendChild(label);
-        // 占位：暂不绑定具体逻辑，只阻止冒泡以免面板被外部点击关闭。
-        btn.addEventListener('click', event => event.stopPropagation());
+        btn.addEventListener('click', event => {
+            event.stopPropagation();
+            if (cmd.id === 'expert') renderExpertPicker();
+            // skill / mode 仍为占位
+        });
+        els.commandPanel.appendChild(btn);
+    }
+}
+
+// 在 + 面板里展开专家选择器：每个对话单独选择，写入当前会话的 expertId。
+function renderExpertPicker() {
+    if (!els.commandPanel || !window.LlamaExperts) return;
+    const api = window.LlamaExperts;
+    const conv = getActiveConversation();
+    const activeId = (conv && conv.expertId) || 'general';
+    els.commandPanel.innerHTML = '';
+    els.commandPanel.classList.add('expert-mode');
+
+    // 返回按钮
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'command-btn';
+    back.title = '返回';
+    back.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span>返回</span>';
+    back.addEventListener('click', ev => { ev.stopPropagation(); renderCommandPanel(); });
+    els.commandPanel.appendChild(back);
+
+    for (const e of api.list()) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'command-btn' + (e.id === activeId ? ' selected' : '');
+        btn.title = e.prompt || e.desc || e.name;
+        btn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.2"/><path d="M5.5 20a6.5 6.5 0 0 1 13 0"/></svg>';
+        const name = document.createElement('span');
+        name.textContent = e.name;
+        btn.appendChild(name);
+        if (e.desc) {
+            const desc = document.createElement('span');
+            desc.className = 'command-btn-expert-desc';
+            desc.textContent = e.desc;
+            btn.appendChild(desc);
+        }
+        if (e.id === activeId) {
+            const tick = document.createElement('span');
+            tick.textContent = '✓';
+            btn.appendChild(tick);
+        }
+        btn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            // 新建对话界面还没有会话：用户既然选了专家就创建一个会话来承载它，
+            // 之后 sendMessage 会复用这个会话，expertId 得以保留。
+            const target = ensureConversation();
+            if (target) {
+                target.expertId = e.id;
+                saveConversations();
+                renderWorkspaceTree();
+            }
+            closeCommandPanel();
+        });
         els.commandPanel.appendChild(btn);
     }
 }
@@ -4649,6 +4945,9 @@ document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && state.workspaceMenuOpen) {
         closeWorkspaceMenu();
     }
+    if (event.key === 'Escape' && state.settingsOpen) {
+        closeSettings();
+    }
     if (event.key === 'Escape' && state.themeMenuOpen) {
         closeThemeMenu();
     }
@@ -4723,10 +5022,303 @@ function toggleThemeMenu() {
     else openThemeMenu();
 }
 
+/* ===== 设置面板：正中模态，左栏目 + 右内容 ===== */
+
+// —— 存储栏目 ——
+const STORAGE_LABELS = {
+    [STORAGE_KEY]: '对话记录',
+    [FOLDER_STORAGE_KEY]: '文件夹',
+    [TRASH_STORAGE_KEY]: '回收站',
+    [MODEL_STORAGE_KEY]: '模型选择',
+    [TOOL_LOG_STORAGE_KEY]: '工具日志'
+};
+
+function formatBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function renderStorageInfo() {
+    if (!els.storageSummary || !els.storageTable) return;
+    const keys = Object.keys(STORAGE_LABELS);
+    let total = 0;
+    const rows = [];
+    for (const key of keys) {
+        const raw = localStorage.getItem(key) || '';
+        const bytes = new Blob([raw]).size; // UTF-8 实际字节数
+        total += bytes;
+        rows.push({ key, label: STORAGE_LABELS[key], bytes });
+    }
+    // 会话/文件夹数量
+    let convCount = 0, folderCount = 0;
+    try { convCount = Array.isArray(state.conversations) ? state.conversations.length : 0; } catch {}
+    try { folderCount = Array.isArray(state.folders) ? state.folders.length : 0; } catch {}
+
+    els.storageSummary.innerHTML = '存储位置：浏览器本地存储 <b>localStorage</b>（同源 ' + location.origin + '）<br>'
+        + '共 <b>' + convCount + '</b> 个对话 · <b>' + folderCount + '</b> 个文件夹 · 合计 <b>' + formatBytes(total) + '</b>';
+
+    els.storageTable.innerHTML = '';
+    for (const row of rows) {
+        const el = document.createElement('div');
+        el.className = 'storage-row';
+        const keyEl = document.createElement('span');
+        keyEl.className = 'storage-key';
+        keyEl.textContent = row.key;
+        const label = document.createElement('span');
+        label.textContent = row.label;
+        const size = document.createElement('span');
+        size.className = 'storage-size';
+        size.textContent = formatBytes(row.bytes);
+        el.appendChild(keyEl);
+        el.appendChild(label);
+        el.appendChild(size);
+        els.storageTable.appendChild(el);
+    }
+}
+
+function exportAllConversations() {
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate())
+        + '-' + pad(now.getHours()) + pad(now.getMinutes());
+    const payload = {
+        exported_at: now.toISOString(),
+        version: 1,
+        conversations: state.conversations || [],
+        folders: state.folders || [],
+        trash: state.trash || [],
+        tool_logs: state.toolLogs || []
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'llama-conversations-' + stamp + '.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function clearAllConversations() {
+    const ok = window.confirm('确定清空所有对话数据吗？\\n这会删除全部对话、文件夹、回收站和工具日志，且不可恢复。\\n建议先“导出全部对话”备份。');
+    if (!ok) return;
+    [STORAGE_KEY, FOLDER_STORAGE_KEY, TRASH_STORAGE_KEY, TOOL_LOG_STORAGE_KEY].forEach(key => {
+        try { localStorage.removeItem(key); } catch {}
+    });
+    // 重置内存状态
+    state.conversations = [];
+    state.folders = [];
+    state.trash = [];
+    state.toolLogs = [];
+    state.activeId = null;
+    state.tempConversation = null;
+    state.tempMode = false;
+    saveConversations();
+    saveFolders();
+    saveTrash();
+    closeSettings();
+    renderWorkspaceTree();
+    renderToolLogs(false);
+    enterEmptyLayout();
+}
+
+/* ===== 设置面板：专家（系统提示词）管理，通过 LlamaExperts 接口 ===== */
+
+let expertEditingId = null; // null=新建；字符串=正在编辑该 id
+
+function renderExpertList() {
+    if (!els.expertList || !window.LlamaExperts) return;
+    const api = window.LlamaExperts;
+    els.expertList.innerHTML = '';
+    // 设置面板里只做"专家本身"的增删改；选择哪个专家属于单个对话，在 + 号菜单里操作。
+    for (const e of api.list()) {
+        const item = document.createElement('div');
+        item.className = 'expert-item';
+
+        const main = document.createElement('div');
+        main.className = 'expert-item-main';
+        const name = document.createElement('div');
+        name.className = 'expert-item-name';
+        name.textContent = e.name;
+        const desc = document.createElement('div');
+        desc.className = 'expert-item-desc';
+        desc.textContent = e.desc || (e.prompt ? e.prompt.slice(0, 60) : '（无系统提示词）');
+        main.appendChild(name);
+        main.appendChild(desc);
+
+        const actions = document.createElement('div');
+        actions.className = 'expert-item-actions';
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'expert-icon-btn';
+        editBtn.title = '编辑';
+        editBtn.textContent = '✎';
+        editBtn.addEventListener('click', ev => { ev.stopPropagation(); openExpertEditor(e.id); });
+        actions.appendChild(editBtn);
+        // 删除按钮（内置不可删）
+        if (!e.builtin) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'expert-icon-btn danger';
+            delBtn.title = '删除';
+            delBtn.textContent = '×';
+            delBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                if (window.confirm('确定删除专家「' + e.name + '」吗？')) {
+                    api.remove(e.id);
+                    renderExpertList();
+                }
+            });
+            actions.appendChild(delBtn);
+        }
+
+        item.appendChild(main);
+        item.appendChild(actions);
+        els.expertList.appendChild(item);
+    }
+}
+
+function openExpertEditor(id) {
+    if (!els.expertEditor) return;
+    expertEditingId = typeof id === 'string' ? id : null;
+    const e = expertEditingId ? window.LlamaExperts.get(expertEditingId) : null;
+    if (els.expertEditorTitle) els.expertEditorTitle.textContent = e ? '编辑专家 · ' + e.name : '新建专家';
+    if (els.expertName) els.expertName.value = e ? e.name : '';
+    if (els.expertDesc) els.expertDesc.value = e ? e.desc : '';
+    if (els.expertPrompt) els.expertPrompt.value = e ? e.prompt : '';
+    els.expertEditor.classList.remove('hidden');
+    if (els.expertName) els.expertName.focus();
+}
+
+function closeExpertEditor() {
+    expertEditingId = null;
+    if (els.expertEditor) els.expertEditor.classList.add('hidden');
+}
+
+function saveExpert() {
+    const api = window.LlamaExperts;
+    if (!api || !els.expertName) return;
+    const data = {
+        name: els.expertName.value,
+        desc: els.expertDesc ? els.expertDesc.value : '',
+        prompt: els.expertPrompt ? els.expertPrompt.value : ''
+    };
+    if (!String(data.name).trim()) { window.alert('请填写专家名称'); els.expertName.focus(); return; }
+    if (expertEditingId) api.update(expertEditingId, data);
+    else api.add(data);
+    closeExpertEditor();
+    renderExpertList();
+}
+
+function renderSettingsThemeCards() {
+    if (!els.settingsThemeGrid || !window.LlamaThemes) return;
+    els.settingsThemeGrid.innerHTML = '';
+    const current = window.LlamaThemes.current();
+    const icons = {
+        night: '<circle cx="12" cy="12" r="4"/><path d="M20 15.5A8 8 0 0 1 8.5 4 8 8 0 1 0 20 15.5z"/>',
+        day: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+        colorful: '<path d="M12 3a9 9 0 1 0 0 18h1.5a2 2 0 0 0 1.4-3.4 2 2 0 0 1 1.4-3.4H18a3 3 0 0 0 3-3A9 9 0 0 0 12 3z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7.5" r="1"/><circle cx="15" cy="7.5" r="1"/>'
+    };
+    const defaultIcon = '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2"/>';
+    for (const theme of window.LlamaThemes.list()) {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'settings-theme-card' + (theme.id === current ? ' active' : '');
+        card.dataset.themeId = theme.id;
+        card.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+            + (icons[theme.id] || defaultIcon) + '</svg>'
+            + '<span class="theme-card-name"></span>'
+            + '<span class="theme-card-desc"></span>'
+            + '<span class="theme-card-check">✓</span>';
+        card.querySelector('.theme-card-name').textContent = theme.name;
+        card.querySelector('.theme-card-desc').textContent = theme.desc || '';
+        card.addEventListener('click', event => {
+            event.stopPropagation();
+            window.LlamaThemes.apply(theme.id);
+            renderSettingsThemeCards();
+        });
+        els.settingsThemeGrid.appendChild(card);
+    }
+}
+
+function setSettingsSection(section) {
+    if (section !== 'general' && section !== 'theme' && section !== 'storage' && section !== 'expert') section = 'general';
+    state.settingsSection = section;
+    if (els.settingsNav) {
+        els.settingsNav.querySelectorAll('.settings-nav-item').forEach(item => {
+            item.classList.toggle('active', item.dataset.section === section);
+        });
+    }
+    document.querySelectorAll('.settings-section').forEach(sec => {
+        sec.classList.toggle('hidden', sec.dataset.section !== section);
+        sec.classList.toggle('active', sec.dataset.section === section);
+    });
+    if (section === 'theme') renderSettingsThemeCards();
+    if (section === 'storage') renderStorageInfo();
+    if (section === 'expert') renderExpertList();
+}
+
+function openSettings() {
+    if (!els.settingsOverlay) return;
+    closeRowMenu();
+    closeRegenMenu();
+    closeThemeMenu();
+    closeModelMenu();
+    if (state.workspaceSearchOpen) closeWorkspaceSearch();
+    if (state.workspaceMenuOpen) closeWorkspaceMenu();
+    if (state.commandPanelOpen) closeCommandPanel();
+    state.settingsOpen = true;
+    els.settingsOverlay.classList.remove('hidden');
+    setSettingsSection(state.settingsSection);
+}
+
+function closeSettings() {
+    state.settingsOpen = false;
+    if (els.settingsOverlay) els.settingsOverlay.classList.add('hidden');
+}
+
 els.themeMenuBtn.addEventListener('click', event => {
     event.stopPropagation();
-    toggleThemeMenu();
+    openSettings();
 });
+
+if (els.settingsModalClose) {
+    els.settingsModalClose.addEventListener('click', event => {
+        event.stopPropagation();
+        closeSettings();
+    });
+}
+if (els.settingsOverlay) {
+    els.settingsOverlay.addEventListener('click', event => {
+        if (event.target === els.settingsOverlay) closeSettings();
+    });
+}
+if (els.settingsNav) {
+    els.settingsNav.addEventListener('click', event => {
+        const item = event.target.closest('.settings-nav-item');
+        if (item) setSettingsSection(item.dataset.section);
+    });
+}
+if (els.storageExportBtn) {
+    els.storageExportBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        exportAllConversations();
+    });
+}
+if (els.storageClearBtn) {
+    els.storageClearBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        clearAllConversations();
+    });
+}
+
+// 专家管理按钮
+if (els.expertNewBtn) els.expertNewBtn.addEventListener('click', ev => { ev.stopPropagation(); openExpertEditor(null); });
+if (els.expertSaveBtn) els.expertSaveBtn.addEventListener('click', ev => { ev.stopPropagation(); saveExpert(); });
+if (els.expertCancelBtn) els.expertCancelBtn.addEventListener('click', ev => { ev.stopPropagation(); closeExpertEditor(); });
 
 if (els.settingsGeneralBtn) {
     // “常规”目前仅占位，不绑定功能
@@ -4805,13 +5397,20 @@ function init() {
 
     // 兼容旧数据：把历史 WebP 图片异步转成 llama.cpp 可解码的 JPEG；完成后重渲染一次。
     migrateLegacyWebpImages().then(changed => {
-        if (changed) renderMessages();
+        if (changed) {
+            const top = state.scrollPositions[currentViewConvId()];
+            if (Number.isFinite(top) && top > 0) state.pendingScrollRestore = top;
+            renderMessages();
+        }
     });
 
     renderWorkspaceTree();
     renderToolLogs(false);
 
     if (sorted.length) {
+        // 刷新恢复：登记上次保存的滚动位置，renderMessages 完成后恢复
+        const savedTop = state.scrollPositions[state.activeId];
+        if (Number.isFinite(savedTop) && savedTop > 0) state.pendingScrollRestore = savedTop;
         renderMessages();
         enterChatLayout();
     } else {
@@ -4848,8 +5447,10 @@ function init() {
     initSideChat();
     initSelectionMenu();
     initPerfMonitor();
+    initConnectionMonitor();
     setSidebarTab(state.sidebarTab);
     renderPendingImages();
+    scheduleBuddyBlink();
 }
 
 init();

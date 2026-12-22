@@ -318,6 +318,160 @@
   }
   .image-lightbox-close:hover { background: var(--w-30); }
   .image-lightbox-name { color: var(--text-3); font-size: 12.5px; }
+
+  /* 设置面板：正中模态，左栏目 + 右内容 */
+  .settings-overlay {
+    position: fixed; inset: 0; z-index: 120;
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, .55);
+    backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px);
+  }
+  .settings-overlay.hidden { display: none; }
+  .settings-modal {
+    width: min(780px, 94vw); height: min(540px, 88vh);
+    display: flex; flex-direction: column;
+    background: var(--menu-bg);
+    border: 1px solid var(--w-14);
+    border-radius: 16px;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(255, 255, 255, .07);
+    overflow: hidden;
+  }
+  .settings-modal-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--w-09);
+    flex-shrink: 0;
+  }
+  .settings-modal-title { font-size: 15px; font-weight: 600; color: var(--text-1); }
+  .settings-modal-close {
+    width: 28px; height: 28px; border: none; border-radius: 8px;
+    background: transparent; color: var(--muted-2);
+    font-size: 21px; line-height: 1; cursor: pointer;
+  }
+  .settings-modal-close:hover { background: var(--w-10); color: var(--text-1); }
+  .settings-modal-body { flex: 1; min-height: 0; display: flex; }
+  .settings-nav {
+    width: 168px; flex-shrink: 0;
+    padding: 14px 10px;
+    display: flex; flex-direction: column; gap: 4px;
+    background: var(--w-05);
+    border-right: 1px solid var(--w-09);
+    overflow-y: auto;
+  }
+  .settings-nav-item {
+    display: flex; align-items: center; gap: 9px;
+    padding: 9px 11px;
+    border: none; border-radius: 8px;
+    background: transparent; color: var(--text-2);
+    font-size: 13px; text-align: left; cursor: pointer;
+    font-family: inherit;
+  }
+  .settings-nav-item svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted-2); }
+  .settings-nav-item:hover { background: var(--w-08); }
+  .settings-nav-item.active { background: var(--indigo-22); color: var(--accent-2); }
+  .settings-nav-item.active svg { color: var(--accent-2); }
+  .settings-content {
+    flex: 1; min-width: 0; padding: 20px 22px;
+    overflow-y: auto;
+  }
+  .settings-content::-webkit-scrollbar { width: 6px; }
+  .settings-content::-webkit-scrollbar-thumb { background: var(--w-30); border-radius: 3px; }
+  .settings-section.hidden { display: none; }
+  .settings-section-title { margin: 0 0 16px; font-size: 13.5px; font-weight: 600; color: var(--text-1); }
+  .settings-hint { margin: 0 0 14px; font-size: 12px; color: var(--muted-3); }
+  .settings-theme-grid { display: flex; flex-direction: column; gap: 6px; }
+  .settings-theme-card {
+    width: 100%;
+    display: flex; align-items: center; gap: 12px;
+    padding: 11px 14px;
+    border: 1px solid transparent; border-radius: 6px;
+    background: var(--w-05); color: var(--text-2);
+    font-size: 13px; text-align: left; cursor: pointer; font-family: inherit;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .settings-theme-card:hover { background: var(--w-08); }
+  .settings-theme-card.active { border-color: var(--w-14); background: var(--indigo-22); color: var(--accent-2); }
+  .settings-theme-card svg { width: 18px; height: 18px; flex-shrink: 0; color: var(--muted-2); }
+  .settings-theme-card.active svg { color: var(--accent-2); }
+  .settings-theme-card .theme-card-name { flex-shrink: 0; font-weight: 500; }
+  .settings-theme-card .theme-card-desc {
+    margin-left: auto; font-size: 11px; color: var(--muted-3);
+    text-align: right; line-height: 1.35;
+  }
+  .settings-theme-card .theme-card-check { margin-left: 6px; color: var(--accent-2); font-size: 14px; visibility: hidden; }
+  .settings-theme-card.active .theme-card-check { visibility: visible; }
+  /* 存储栏目 */
+  .storage-summary {
+    padding: 12px 14px; margin-bottom: 14px;
+    border: 1px solid var(--w-10); border-radius: 6px;
+    background: var(--w-05);
+    font-size: 12.5px; line-height: 1.7; color: var(--text-2);
+  }
+  .storage-summary b { color: var(--accent-2); font-weight: 600; }
+  .storage-table { display: flex; flex-direction: column; gap: 2px; margin-bottom: 16px; }
+  .storage-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 12px; border-radius: 6px;
+    font-size: 12px; color: var(--text-2);
+  }
+  .storage-row:nth-child(odd) { background: var(--w-05); }
+  .storage-row .storage-key { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--muted-2); }
+  .storage-row .storage-size { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--text-1); }
+  .storage-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .storage-btn {
+    padding: 8px 14px; border: 1px solid var(--w-14); border-radius: 6px;
+    background: var(--w-08); color: var(--text-1);
+    font-size: 12.5px; cursor: pointer; font-family: inherit;
+  }
+  .storage-btn:hover { background: var(--w-12); }
+  .storage-btn.danger { color: #ff8a8a; border-color: rgba(239, 71, 111, .35); background: rgba(239, 71, 111, .08); }
+  .storage-btn.danger:hover { background: rgba(239, 71, 111, .16); }
+
+  /* 专家管理 */
+  .expert-toolbar { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+  .expert-list { display: flex; flex-direction: column; gap: 6px; }
+  .expert-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 11px; border: 1px solid var(--w-10); border-radius: 7px;
+    background: var(--w-05); cursor: pointer;
+  }
+  .expert-item:hover { background: var(--w-08); }
+  .expert-item.current { border-color: var(--accent-3); background: var(--indigo-22); }
+  .expert-item-main { flex: 1; min-width: 0; }
+  .expert-item-name { font-size: 12.5px; color: var(--text-1); font-weight: 600; }
+  .expert-item-desc {
+    font-size: 10.5px; color: var(--muted-3); margin-top: 2px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .expert-item-actions { display: flex; gap: 4px; }
+  .expert-icon-btn {
+    width: 24px; height: 24px; border: none; border-radius: 5px;
+    background: transparent; color: var(--muted-2);
+    font-size: 12px; cursor: pointer;
+  }
+  .expert-icon-btn:hover { background: var(--w-12); color: var(--text-1); }
+  .expert-icon-btn.danger:hover { color: #ff8a8a; }
+  .expert-current-tag {
+    font-size: 10px; color: var(--accent-2); border: 1px solid var(--accent-3);
+    border-radius: 4px; padding: 1px 5px; flex-shrink: 0;
+  }
+  .expert-editor {
+    margin-top: 12px; padding: 12px;
+    border: 1px solid var(--w-14); border-radius: 8px; background: var(--w-05);
+  }
+  .expert-editor.hidden { display: none; }
+  .expert-editor-title { font-size: 12.5px; font-weight: 600; color: var(--text-1); margin-bottom: 10px; }
+  .expert-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; }
+  .expert-field > span { font-size: 11px; color: var(--muted-2); }
+  .expert-field input, .expert-field textarea {
+    width: 100%; box-sizing: border-box;
+    padding: 7px 9px; border: 1px solid var(--w-12); border-radius: 6px;
+    background: var(--input-bg); color: var(--text-1);
+    font-size: 12.5px; font-family: inherit; resize: vertical;
+  }
+  .expert-field input:focus, .expert-field textarea:focus { outline: none; border-color: var(--accent-3); }
+  .expert-editor-actions { display: flex; gap: 8px; justify-content: flex-end; }
   /* 工作区树：文件夹与其会话共用一个滚动区 */
   .workspace-tree {
     display: flex; flex-direction: column; gap: 2px;
@@ -514,6 +668,50 @@
     transition: background .18s ease;
   }
   .file-sidebar-content.hidden { display: none; }
+
+  /* 伙伴：像素表情画布 */
+  .buddy-stage {
+    flex: 1; min-height: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px;
+    padding: 20px;
+  }
+  .buddy-canvas-wrap {
+    width: min(240px, 80%);
+    aspect-ratio: 1 / 1;
+    padding: 10px;
+    border: 1px solid var(--w-12); border-radius: 12px;
+    background: var(--w-05);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 8px 24px rgba(0,0,0,.2);
+    animation: buddy-breathe 3.6s ease-in-out infinite;
+  }
+  @keyframes buddy-breathe {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-6px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .buddy-canvas-wrap { animation: none; }
+  }
+  #buddy-canvas {
+    width: 100%; height: 100%;
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    border-radius: 4px;
+    background: #1b1e22;
+  }
+  .buddy-picker { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+  .buddy-picker-btn {
+    padding: 5px 12px; border: 1px solid var(--w-12); border-radius: 6px;
+    background: var(--w-05); color: var(--text-2);
+    font-size: 11.5px; font-family: inherit; cursor: pointer;
+  }
+  .buddy-picker-btn:hover { background: var(--w-10); }
+  .buddy-picker-btn.active { border-color: var(--accent-3); background: var(--indigo-22); color: var(--accent-2); }
+  .buddy-caption {
+    font-size: 12.5px; color: var(--muted-2);
+    letter-spacing: .5px;
+  }
 
   /* 侧栏临时对话 */
   .side-chat-top { display: flex; align-items: center; gap: 6px; padding: 8px 4px; }
@@ -1071,14 +1269,29 @@
   }
   .sidebar-footer:hover { background: var(--w-08); }
   .avatar {
+    position: relative;
     width: 38px; height: 38px;
     border-radius: 50%;
     background: radial-gradient(circle at 30% 30%, #a8e063, #2f6f3e);
     display: flex; align-items: center; justify-content: center;
     font-size: 16px;
   }
-  .account-info { flex: 1; }
+  .account-info { flex: 1; min-width: 0; }
   .account-info .name { font-size: 14px; font-weight: 600; color: var(--text-1); }
+  /* 连接状态指示：check=灰、ok=绿、offline=红 */
+  .conn-dot {
+    width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
+    background: var(--muted-3); border: 2px solid var(--side-panel-bg, var(--menu-bg));
+    transition: background .2s ease, box-shadow .2s ease;
+  }
+  .avatar .conn-dot { position: absolute; right: -1px; bottom: -1px; }
+  .conn-dot.ok { background: #4ade80; box-shadow: 0 0 7px rgba(74,222,128,.6); }
+  .conn-dot.offline { background: #ef476f; box-shadow: 0 0 7px rgba(239,71,111,.6); }
+  .conn-dot.checking { background: var(--muted-3); }
+  .conn-status { font-size: 10.5px; color: var(--muted-3); margin-top: 2px; }
+  .conn-status.offline { color: #ef476f; }
+  .conn-status.ok { color: var(--muted-3); }
+  .conn-dot-model { width: 8px; height: 8px; border: none; }
 
   /* ============ 主区域 ============ */
   .main {
@@ -1299,6 +1512,12 @@
     color: var(--accent-2); outline: none;
   }
   .command-btn svg { flex-shrink: 0; opacity: .85; }
+  /* + 面板：专家选择器 */
+  .command-panel.expert-mode { flex-wrap: wrap; max-width: min(560px, 90vw); justify-content: flex-start; }
+  .command-panel.expert-mode .command-btn { font-size: 12.5px; padding: 7px 11px; }
+  .command-btn.selected { background: var(--indigo-32); border-color: var(--accent-3); color: var(--accent-2); }
+  .command-btn-expert-desc { font-size: 10.5px; color: var(--muted-3); margin-left: 2px; }
+  .command-btn.selected .command-btn-expert-desc { color: var(--muted-2); }
   .prompt-box input {
     flex: 1;
     background: transparent;
@@ -1450,9 +1669,38 @@
   }
   .reasoning-panel summary {
     list-style: none;
+    position: relative; overflow: hidden;
     display: flex; align-items: center; gap: 8px;
     padding: 8px 10px; cursor: pointer;
     color: var(--muted-2); font-size: 12px; font-weight: 600;
+  }
+  /* 执行中：一道窄高光从左到右循环扫过折叠条，作为"正在干活"的指示。
+     注意：光带必须做成"窄条并跨容器扫掠"，不能用铺满容器的渐变做 translateX——
+     后者在 overflow:hidden 下几乎全程停在容器外，肉眼看不到光在扫。 */
+  .reasoning-panel.is-active > summary::after {
+    content: ''; position: absolute;
+    top: 0; bottom: 0; left: 0; width: 35%;
+    pointer-events: none; z-index: 1;
+    background: linear-gradient(90deg,
+      transparent 0%,
+      rgba(255, 255, 255, .20) 50%,
+      transparent 100%);
+    animation: reasoning-shimmer 1.6s linear infinite;
+  }
+  @keyframes reasoning-shimmer {
+    from { transform: translateX(-120%); }
+    to { transform: translateX(320%); }
+  }
+  /* 浅色主题下白光不明显，改用深色高光 */
+  html.theme-day .reasoning-panel.is-active > summary::after,
+  html[data-theme="day"] .reasoning-panel.is-active > summary::after {
+    background: linear-gradient(90deg,
+      transparent 0%,
+      rgba(0, 0, 0, .10) 50%,
+      transparent 100%);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .reasoning-panel.is-active > summary::after { animation: none; display: none; }
   }
   .reasoning-panel summary::-webkit-details-marker { display: none; }
   .reasoning-panel summary::before {
@@ -1747,6 +1995,15 @@
 <!-- 数学公式样式 -->
 <link rel="stylesheet" href="./vendor/rich/katex.min.css">
 <script src="themes/themes.js"></script>
+<!-- 伙伴表情模块：先加载接口，再加载各表情文件（新增表情在此加一行 script） -->
+<script src="expressions/expressions.js"></script>
+<script src="expressions/expr-smile.js"></script>
+<script src="expressions/expr-wink.js"></script>
+<!-- 专家模块：系统提示词管理（设置面板与将来的 + 专家按钮共用） -->
+<script src="experts/experts.js"></script>
+<script src="expressions/expr-tired.js"></script>
+<script src="expressions/expr-think.js"></script>
+<script src="expressions/expr-dazed.js"></script>
 </head>
 <body>
 
@@ -1849,11 +2106,15 @@
         <div class="theme-submenu hidden" id="theme-submenu"></div>
       </div>
 
-      <!-- [GEMINI-TEXT] 账号区结构保留，后续改成后端状态展示 -->
-      <div class="sidebar-footer">
-        <div class="avatar">🌳</div>
+      <!-- 底部账号区：兼作后端连接状态展示 -->
+      <div class="sidebar-footer" id="sidebar-footer" title="查看模型连接状态">
+        <div class="avatar">
+          🌳
+          <span class="conn-dot" id="conn-dot-main" title="连接状态"></span>
+        </div>
         <div class="account-info">
           <div class="name">AOBA ICEBREAKER</div>
+          <div class="conn-status" id="conn-status-text">正在检查连接…</div>
         </div>
         <button class="icon-btn" id="theme-menu-btn" style="width:30px;height:30px" title="切换主题">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1906,6 +2167,7 @@
           <!-- 模型选择：自定义下拉面板，选项名与 LlamaTray 托盘菜单一致 -->
           <div class="model-select" id="model-select">
             <button type="button" class="model-select-btn" id="model-select-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="模型">
+              <span class="conn-dot conn-dot-model" id="conn-dot-model" title="模型连接状态"></span>
               <span class="model-select-label" id="model-select-label">Qwen3.6-35B  Q4_K_M</span>
               <svg class="model-select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <path d="M6 9l6 6 6-6"/>
@@ -1953,6 +2215,7 @@
       <div class="file-sidebar-resizer" id="file-preview-resizer" title="拖动调整宽度"></div>
       <div class="file-sidebar-inner">
         <div class="file-sidebar-tabs">
+          <button type="button" class="file-sidebar-tab" id="sidebar-tab-buddy" data-sidebar-tab="buddy" aria-selected="false">伙伴</button>
           <button type="button" class="file-sidebar-tab active" id="sidebar-tab-file" data-sidebar-tab="file" aria-selected="true">文件</button>
           <button type="button" class="file-sidebar-tab" id="sidebar-tab-chat" data-sidebar-tab="chat" aria-selected="false">临时对话</button>
           <button type="button" class="file-sidebar-tab" id="sidebar-tab-perf" data-sidebar-tab="perf" aria-selected="false">性能监控</button>
@@ -1960,6 +2223,16 @@
           <button type="button" class="icon-btn file-preview-close" id="file-preview-close" title="关闭右侧边栏">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
           </button>
+        </div>
+
+        <div class="file-sidebar-content hidden" id="file-sidebar-content-buddy">
+          <div class="buddy-stage">
+            <div class="buddy-canvas-wrap">
+              <canvas id="buddy-canvas" width="32" height="32" aria-label="伙伴像素表情"></canvas>
+            </div>
+            <div class="buddy-picker" id="buddy-picker" aria-label="选择表情"></div>
+            <div class="buddy-caption" id="buddy-caption">伙伴 · 笑脸</div>
+          </div>
         </div>
 
         <div class="file-sidebar-content" id="file-sidebar-content-file">
@@ -2072,6 +2345,92 @@
   <button class="image-lightbox-close" id="image-lightbox-close" type="button" title="关闭预览">×</button>
   <img id="image-lightbox-img" alt="" />
   <div class="image-lightbox-name" id="image-lightbox-name"></div>
+</div>
+
+<!-- 设置面板：主页面正中的模态弹窗，左侧栏目 + 右侧内容 -->
+<div class="settings-overlay hidden" id="settings-overlay">
+  <div class="settings-modal" id="settings-modal" role="dialog" aria-modal="true" aria-label="设置">
+    <div class="settings-modal-head">
+      <span class="settings-modal-title">设置</span>
+      <button class="settings-modal-close" id="settings-modal-close" type="button" title="关闭设置" aria-label="关闭设置">×</button>
+    </div>
+    <div class="settings-modal-body">
+      <nav class="settings-nav" id="settings-nav" aria-label="设置栏目">
+        <button type="button" class="settings-nav-item active" data-section="general">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h.1a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
+          </svg>
+          <span>常规</span>
+        </button>
+        <button type="button" class="settings-nav-item" data-section="theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>
+          </svg>
+          <span>主题</span>
+        </button>
+        <button type="button" class="settings-nav-item" data-section="storage">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>
+          </svg>
+          <span>存储</span>
+        </button>
+        <button type="button" class="settings-nav-item" data-section="expert">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="8" r="3.2"/><path d="M5.5 20a6.5 6.5 0 0 1 13 0"/>
+          </svg>
+          <span>专家</span>
+        </button>
+      </nav>
+      <div class="settings-content">
+        <section class="settings-section active" id="settings-section-general" data-section="general">
+          <h2 class="settings-section-title">常规</h2>
+          <p class="settings-hint">常规设置将在这里配置。</p>
+        </section>
+        <section class="settings-section hidden" id="settings-section-theme" data-section="theme">
+          <h2 class="settings-section-title">主题</h2>
+          <p class="settings-hint">选择界面主题。</p>
+          <div class="settings-theme-grid" id="settings-theme-grid"></div>
+        </section>
+        <section class="settings-section hidden" id="settings-section-storage" data-section="storage">
+          <h2 class="settings-section-title">存储</h2>
+          <p class="settings-hint">对话与界面状态保存在浏览器本地存储（localStorage）中，不会上传到服务器。</p>
+          <div class="storage-summary" id="storage-summary">正在读取存储信息…</div>
+          <div class="storage-table" id="storage-table"></div>
+          <div class="storage-actions">
+            <button type="button" class="storage-btn" id="storage-export-btn">导出全部对话 (JSON)</button>
+            <button type="button" class="storage-btn danger" id="storage-clear-btn">清空对话数据</button>
+          </div>
+        </section>
+        <section class="settings-section hidden" id="settings-section-expert" data-section="expert">
+          <h2 class="settings-section-title">专家</h2>
+          <p class="settings-hint">在这里新建和管理专家（每个专家是一套系统提示词）。在具体对话中点“+”选择本次对话使用的专家。</p>
+          <div class="expert-toolbar">
+            <button type="button" class="storage-btn" id="expert-new-btn">+ 新建专家</button>
+          </div>
+          <div class="expert-list" id="expert-list"></div>
+          <div class="expert-editor hidden" id="expert-editor">
+            <div class="expert-editor-title" id="expert-editor-title">新建专家</div>
+            <label class="expert-field">
+              <span>名称</span>
+              <input type="text" id="expert-name" maxlength="40" placeholder="例如：代码审查员" />
+            </label>
+            <label class="expert-field">
+              <span>描述</span>
+              <input type="text" id="expert-desc" maxlength="80" placeholder="一句话说明这个专家" />
+            </label>
+            <label class="expert-field">
+              <span>系统提示词</span>
+              <textarea id="expert-prompt" rows="7" placeholder="你是一位……"></textarea>
+            </label>
+            <div class="expert-editor-actions">
+              <button type="button" class="storage-btn" id="expert-save-btn">保存</button>
+              <button type="button" class="storage-btn" id="expert-cancel-btn">取消</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
 </div>
 
 <!-- 主聊天选区浮动菜单 -->

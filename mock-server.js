@@ -227,10 +227,22 @@ app.get('/api/perf/slots', async (req, res) => {
     }]);
 });
 
-app.get('/health', (req, res) => {
+app.get('/health', async (req, res) => {
+    // 探测真实模型（llama.cpp 8080）是否在线，与网关自身状态分开上报。
+    // 前端据此显示"已连接 / 未连接"。mock 模式没有真实模型，视为在线。
+    let modelOk = true;
+    if (UPSTREAM === 'real') {
+        try {
+            const r = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(1500) });
+            modelOk = r.ok;
+        } catch {
+            modelOk = false;
+        }
+    }
     res.json({
         name: 'LlamaTools Frontend Gateway',
         status: 'running',
+        model_ok: modelOk,
         mode: UPSTREAM,
         port: PORT,
         scenarios: UPSTREAM === 'mock' ? [...SCENARIOS] : [],
