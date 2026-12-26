@@ -45,6 +45,7 @@ html[data-theme="test"] {
   --muted-2: #8F87A0;
   --muted-3: #6F6780;
   --muted-4: #57506A;
+  --tool-hint-color: #A196AE;
 
   --accent-1: #C084FC;
   --accent-2: #E9D5FF;

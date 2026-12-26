@@ -1,0 +1,83 @@
+/* ===== 主题切换过渡：背景用遮罩盖住瞬间替换，UI 颜色同步渐变 ===== */
+:root {
+  --theme-transition-duration: 420ms;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-code: Consolas, "Cascadia Mono", "Courier New", monospace;
+  --rich-red: #FF8A8A;
+  --rich-green: #8BE0A4;
+  --rich-blue: #8AB4F8;
+  --rich-purple: #C792EA;
+  --rich-orange: #F6BF7D;
+  --rich-gray: #AEB6C2;
+  /* 右侧边栏：暗色主题的机械键帽变量；使用纯色半透明保证书签与面板无缝一体 */
+  --side-panel-bg: rgba(255, 255, 255, .07);
+  --side-panel-line: var(--w-12);
+  --mech-track-bg: var(--k-35);
+  --mech-track-shadow: rgba(0, 0, 0, .55);
+  --mech-key-bg: var(--menu-bg);
+  --mech-key-edge: #120d26;
+  --mech-key-shadow: rgba(0, 0, 0, .65);
+  --mech-key-highlight: rgba(255, 255, 255, .30);
+  --mech-key-inset: rgba(255, 255, 255, .25);
+  --mech-key-text: var(--muted-2);
+  --mech-key-text-hover: var(--text-2);
+  --mech-active-highlight: rgba(255, 255, 255, .18);
+  --mech-panel-glow: var(--accent-1);
+  /* 代码预览语法高亮（默认暗色；日间与临时模式各自覆盖） */
+  --code-keyword: #C792EA;
+  --code-string: #C3E88D;
+  --code-comment: #7F8C98;
+  --code-number: #F78C6C;
+  --code-function: #82AAFF;
+  --code-class: #FFCB6B;
+  --code-operator: #89DDFF;
+  --code-punctuation: #A6ACCD;
+  --code-tag: #F07178;
+  --code-attr: #FFCB6B;
+  --code-property: #82AAFF;
+  --code-regex: #89DDFF;
+}
+.theme-veil {
+  position: fixed; inset: 0; z-index: 1;
+  pointer-events: none; opacity: 1;
+  transition: opacity var(--theme-transition-duration) cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+/* 原生 View Transitions API：新旧整屏画面 GPU 交叉淡入淡出 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--theme-transition-duration);
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+html.theme-transitioning body,
+html.theme-transitioning .glass,
+html.theme-transitioning .sidebar,
+html.theme-transitioning .file-sidebar,
+html.theme-transitioning .file-sidebar-content,
+html.theme-transitioning .settings-overlay,
+html.theme-transitioning .settings-modal,
+html.theme-transitioning .workspace-bar,
+html.theme-transitioning .side-row,
+html.theme-transitioning .folder-item,
+html.theme-transitioning .conv-item,
+html.theme-transitioning .prompt-box,
+html.theme-transitioning .msg .body,
+html.theme-transitioning .model-select-btn,
+html.theme-transitioning .send-btn,
+html.theme-transitioning .workspace-menu,
+html.theme-transitioning .model-select-menu,
+html.theme-transitioning .command-panel,
+html.theme-transitioning .msg-rail-panel,
+html.theme-transitioning .row-menu,
+html.theme-transitioning .regen-menu,
+html.theme-transitioning .selection-menu {
+  transition:
+    background-color var(--theme-transition-duration) ease,
+    color var(--theme-transition-duration) ease,
+    border-color var(--theme-transition-duration) ease,
+    box-shadow var(--theme-transition-duration) ease,
+    backdrop-filter var(--theme-transition-duration) ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --theme-transition-duration: 0ms; }
+}

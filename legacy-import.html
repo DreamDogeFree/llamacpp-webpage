@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>导入旧数据 · llama-frontend</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; padding: 32px 16px;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: #0b0d14; color: #e6e8ef;
+    display: flex; justify-content: center; align-items: flex-start;
+  }
+  .card {
+    width: min(760px, 100%); padding: 26px 28px 24px;
+    background: #141826; border: 1px solid rgba(255,255,255,.09);
+    border-radius: 16px; box-shadow: 0 18px 50px rgba(0,0,0,.45);
+  }
+  h1 { margin: 0 0 6px; font-size: 19px; font-weight: 600; }
+  h1 .tag {
+    display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 500; vertical-align: middle;
+    background: rgba(139,156,245,.16); color: #aab6ff; border: 1px solid rgba(139,156,245,.35);
+  }
+  .sub { margin: 0 0 18px; font-size: 13px; line-height: 1.7; color: #9aa3b8; }
+  .sub code { padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,.07); font-family: Consolas, ui-monospace, monospace; font-size: 12px; color: #c7d0ea; }
+  .banner {
+    margin: 0 0 16px; padding: 10px 12px; border-radius: 10px; font-size: 13px; line-height: 1.6;
+    background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.35); color: #fbd38d;
+  }
+  .banner.hidden { display: none; }
+  .current {
+    margin-bottom: 14px; padding: 10px 14px; border-radius: 10px; font-size: 13px;
+    background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.07); color: #b7c0d6;
+  }
+  .current b { color: #fff; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  input[type="file"] {
+    font-size: 13px; color: #b7c0d6;
+  }
+  input[type="file"]::file-selector-button {
+    margin-right: 10px; padding: 8px 14px; border-radius: 9px; cursor: pointer;
+    border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.06); color: #e6e8ef;
+    font-family: inherit; font-size: 13px;
+  }
+  button {
+    padding: 9px 16px; border-radius: 9px; border: 1px solid rgba(255,255,255,.14);
+    background: rgba(255,255,255,.06); color: #e6e8ef; font-size: 13.5px; cursor: pointer;
+    font-family: inherit; transition: background .15s;
+  }
+  button:hover:not(:disabled) { background: rgba(255,255,255,.12); }
+  button.primary { background: #5b6ee1; border-color: #6d7ff0; color: #fff; }
+  button.primary:hover:not(:disabled) { background: #6b7cf0; }
+  button:disabled { opacity: .45; cursor: default; }
+  a.go {
+    display: inline-block; padding: 9px 16px; border-radius: 9px; text-decoration: none;
+    background: #1f9d6b; border: 1px solid #27b77e; color: #fff; font-size: 13.5px;
+  }
+  a.go.hidden { display: none; }
+  textarea {
+    width: 100%; height: 130px; padding: 10px 12px; resize: vertical;
+    border-radius: 10px; border: 1px solid rgba(255,255,255,.1);
+    background: #0e1220; color: #b9c2d8; font-family: Consolas, ui-monospace, monospace; font-size: 12px; line-height: 1.55;
+  }
+  .preview { margin-top: 12px; padding: 12px 14px; border-radius: 10px; font-size: 13px; line-height: 1.8; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.07); color: #b7c0d6; }
+  .preview.hidden, .result.hidden { display: none; }
+  .preview b, .result b { color: #fff; }
+  .result { margin-top: 14px; padding: 14px 16px; border-radius: 12px; font-size: 13.5px; line-height: 1.9; background: rgba(16,185,129,.08); border: 1px solid rgba(16,185,129,.35); }
+  .result.error { background: rgba(239,68,68,.08); border-color: rgba(239,68,68,.35); color: #fca5a5; }
+  .steps { margin-top: 18px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.08); font-size: 13px; line-height: 1.9; color: #9aa3b8; }
+  .steps code { padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,.07); font-family: Consolas, ui-monospace, monospace; font-size: 12px; color: #c7d0ea; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>导入旧数据 <span class="tag">http://127.0.0.1:8091</span></h1>
+  <p class="sub">
+    本页必须经 <code>http://127.0.0.1:8091/legacy-import.html</code> 打开（先双击 <code>start.bat</code>），
+    这样写入的 localStorage 才和新版应用同源。导入采用<b>合并</b>方式：不会删除现有对话，同 id 的按更新时间保留较新的一份。
+  </p>
+  <div class="banner hidden" id="protocol-banner"></div>
+  <div class="current" id="current-info">正在读取当前存储…</div>
+
+  <div class="row">
+    <input type="file" id="file-input" accept=".json,application/json">
+  </div>
+  <textarea id="json-input" spellcheck="false" placeholder="或把 legacy-export.html 导出的 JSON 粘贴到这里…"></textarea>
+  <div class="preview hidden" id="preview"></div>
+  <div class="row" style="margin-top:14px">
+    <button type="button" class="primary" id="import-btn" disabled>导入到当前站点</button>
+    <a class="go hidden" id="go-app" href="./">进入应用 →</a>
+  </div>
+  <div class="result hidden" id="result"></div>
+
+  <div class="steps">
+    <b>操作步骤：</b><br>
+    1. 双击项目目录里的 <code>legacy-export.html</code>（以 file:// 打开），点「下载备份 JSON」；<br>
+    2. 回到本页，在上方选择那个 JSON 文件（或粘贴内容）；<br>
+    3. 点「导入到当前站点」，看到成功摘要后点「进入应用」。<br>
+    如果本页提示不是 http 打开，请先双击 <code>start.bat</code>，再在浏览器地址栏输入 <code>http://127.0.0.1:8091/legacy-import.html</code>。
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var PREFIX = 'llama-frontend-';
+  var $ = function (id) { return document.getElementById(id); };
+  var KEY_CONV = PREFIX + 'conversations-v1';
+  var KEY_FOLDER = PREFIX + 'folders-v1';
+  var KEY_TRASH = PREFIX + 'trash-v1';
+  var KEY_EXPERT = PREFIX + 'experts-v1';
+  var KEY_TOOL = PREFIX + 'tool-logs-v1';
+  var SCALAR_KEYS = [
+    PREFIX + 'model-v1', PREFIX + 'expert-current-v1',
+    PREFIX + 'theme-v1', PREFIX + 'buddy-expression-v1'
+  ];
+
+  function parse(s) { try { return JSON.parse(s); } catch (e) { return null; } }
+  function readArray(key) {
+    var v = parse(localStorage.getItem(key));
+    return Array.isArray(v) ? v : null;
+  }
+  function convStats(list) {
+    var msgs = 0;
+    (list || []).forEach(function (c) { if (c && Array.isArray(c.messages)) msgs += c.messages.length; });
+    return { convs: (list || []).length, msgs: msgs };
+  }
+
+  var httpMode = location.protocol === 'http:' || location.protocol === 'https:';
+  if (!httpMode) {
+    var b = $('protocol-banner');
+    b.textContent = '当前不是经 http://127.0.0.1:8091 打开的（地址协议：' + location.protocol + '），导入会写到错误的源。请先双击 start.bat，再打开 http://127.0.0.1:8091/legacy-import.html。';
+    b.classList.remove('hidden');
+    $('import-btn').disabled = true;
+  }
+
+  function renderCurrent() {
+    if (!httpMode) { $('current-info').textContent = '未通过 http 打开，无法读取当前站点存储。'; return; }
+    var cs = convStats(readArray(KEY_CONV));
+    $('current-info').innerHTML = '当前站点已有：对话 <b>' + cs.convs + '</b> 个（消息 <b>' + cs.msgs + '</b> 条）。';
+  }
+
+  function parseBundle(text) {
+    var bundle = parse(String(text || '').trim());
+    if (!bundle || typeof bundle !== 'object') throw new Error('内容不是合法的 JSON');
+    if (bundle.kind !== 'legacy-localstorage-backup' || !bundle.data || typeof bundle.data !== 'object') {
+      throw new Error('这不是 legacy-export.html 导出的备份文件（缺少 kind/data 字段）');
+    }
+    return bundle;
+  }
+
+  function renderPreview(bundle) {
+    var el = $('preview');
+    var data = bundle.data;
+    var keys = Object.keys(data);
+    var cs = convStats(parse(data[KEY_CONV]));
+    el.classList.remove('hidden');
+    el.textContent = '';
+    var line1 = document.createElement('div');
+    line1.innerHTML = '备份时间：<b>' + String(bundle.exportedAt || '未知').replace(/</g, '&lt;') + '</b>'
+      + ' · 来源：<b>' + String(bundle.sourceOrigin || '未知').replace(/</g, '&lt;') + '</b>';
+    var line2 = document.createElement('div');
+    line2.innerHTML = '包含 <b>' + keys.length + '</b> 个键：对话 <b>' + cs.convs + '</b> 个（消息 <b>' + cs.msgs
+      + '</b> 条）· 文件夹 <b>' + (parse(data[KEY_FOLDER]) || []).length + '</b> 个 · 专家 <b>'
+      + (parse(data[KEY_EXPERT]) || []).length + '</b> 个';
+    el.appendChild(line1);
+    el.appendChild(line2);
+  }
+
+  function mergeArrayById(key, imported, preferNewer) {
+    var cur = readArray(key) || [];
+    var byId = {};
+    cur.forEach(function (x) { if (x && x.id) byId[x.id] = x; });
+    var added = 0, updated = 0;
+    imported.forEach(function (x) {
+      if (!x || !x.id) return;
+      var ex = byId[x.id];
+      if (!ex) { byId[x.id] = x; added++; }
+      else if (preferNewer && (Number(x.updatedAt) || 0) > (Number(ex.updatedAt) || 0)) { byId[x.id] = x; updated++; }
+    });
+    var merged = Object.keys(byId).map(function (k) { return byId[k]; });
+    if (preferNewer) merged.sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); });
+    localStorage.setItem(key, JSON.stringify(merged));
+    return { added: added, updated: updated, total: merged.length };
+  }
+
+  function doImport(text) {
+    var bundle = parseBundle(text);
+    var data = bundle.data;
+    var report = [];
+
+    if (data[KEY_CONV] !== undefined) {
+      var impConvs = parse(data[KEY_CONV]);
+      if (!Array.isArray(impConvs)) throw new Error('备份里的对话数据格式不对');
+      var r = mergeArrayById(KEY_CONV, impConvs, true);
+      report.push('对话：新增 ' + r.added + ' 个，更新 ' + r.updated + ' 个，当前共 ' + r.total + ' 个');
+    }
+    if (data[KEY_FOLDER] !== undefined) {
+      var impFolders = parse(data[KEY_FOLDER]);
+      if (Array.isArray(impFolders)) {
+        var rf = mergeArrayById(KEY_FOLDER, impFolders, false);
+        report.push('文件夹：新增 ' + rf.added + ' 个，当前共 ' + rf.total + ' 个');
+      }
+    }
+    if (data[KEY_TRASH] !== undefined) {
+      var impTrash = parse(data[KEY_TRASH]);
+      if (Array.isArray(impTrash)) {
+        var rt = mergeArrayById(KEY_TRASH, impTrash, false);
+        report.push('回收站：新增 ' + rt.added + ' 个，当前共 ' + rt.total + ' 个');
+      }
+    }
+    if (data[KEY_EXPERT] !== undefined) {
+      var impExperts = parse(data[KEY_EXPERT]);
+      if (Array.isArray(impExperts)) {
+        var re = mergeArrayById(KEY_EXPERT, impExperts, false);
+        report.push('专家：新增 ' + re.added + ' 个，当前共 ' + re.total + ' 个');
+      }
+    }
+    if (data[KEY_TOOL] !== undefined) {
+      var impLogs = parse(data[KEY_TOOL]);
+      if (impLogs && typeof impLogs === 'object' && !Array.isArray(impLogs)) {
+        var curLogs = parse(localStorage.getItem(KEY_TOOL));
+        if (!curLogs || typeof curLogs !== 'object' || Array.isArray(curLogs)) curLogs = {};
+        var logAdded = 0;
+        Object.keys(impLogs).forEach(function (cid) {
+          var logs = impLogs[cid];
+          if (!Array.isArray(logs)) return;
+          if (!Array.isArray(curLogs[cid]) || !curLogs[cid].length) { curLogs[cid] = logs; logAdded++; }
+        });
+        localStorage.setItem(KEY_TOOL, JSON.stringify(curLogs));
+        report.push('工具日志：新增 ' + logAdded + ' 个会话，当前共 ' + Object.keys(curLogs).length + ' 个');
+      }
+    }
+
+    // 单值设置：仅当当前站点还没有时才写入，避免覆盖你新版里已经改过的偏好
+    var scalars = [];
+    SCALAR_KEYS.forEach(function (k) {
+      if (typeof data[k] === 'string' && localStorage.getItem(k) === null) {
+        localStorage.setItem(k, data[k]);
+        scalars.push(k.replace(PREFIX, ''));
+      }
+    });
+    // 其余未知的 llama-frontend-* 键：缺则补（ui-state 属于 sessionStorage，跳过）
+    Object.keys(data).forEach(function (k) {
+      if (k.indexOf(PREFIX) !== 0 || k === PREFIX + 'ui-state-v1') return;
+      if (SCALAR_KEYS.indexOf(k) !== -1 || [KEY_CONV, KEY_FOLDER, KEY_TRASH, KEY_EXPERT, KEY_TOOL].indexOf(k) !== -1) return;
+      if (typeof data[k] === 'string' && localStorage.getItem(k) === null) localStorage.setItem(k, data[k]);
+    });
+    if (scalars.length) report.push('偏好设置：写入 ' + scalars.join('、'));
+
+    return report;
+  }
+
+  function onTextChanged() {
+    var text = $('json-input').value;
+    $('result').classList.add('hidden');
+    $('go-app').classList.add('hidden');
+    if (!text.trim()) { $('preview').classList.add('hidden'); $('import-btn').disabled = true; return; }
+    try {
+      var bundle = parseBundle(text);
+      renderPreview(bundle);
+      $('import-btn').disabled = !httpMode;
+    } catch (e) {
+      $('preview').classList.add('hidden');
+      $('import-btn').disabled = true;
+      var r = $('result');
+      r.className = 'result error';
+      r.textContent = e.message;
+      r.classList.remove('hidden');
+    }
+  }
+
+  $('file-input').addEventListener('change', function () {
+    var f = this.files && this.files[0];
+    if (!f) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      $('json-input').value = String(reader.result || '');
+      onTextChanged();
+    };
+    reader.onerror = function () {
+      var r = $('result');
+      r.className = 'result error';
+      r.textContent = '读取文件失败，请重试或直接粘贴 JSON 内容。';
+      r.classList.remove('hidden');
+    };
+    reader.readAsText(f, 'utf-8');
+  });
+
+  $('json-input').addEventListener('input', onTextChanged);
+
+  $('import-btn').addEventListener('click', function () {
+    var r = $('result');
+    try {
+      var report = doImport($('json-input').value);
+      r.className = 'result';
+      r.textContent = '';
+      var title = document.createElement('div');
+      title.innerHTML = '<b>导入成功。</b>刷新后即可看到旧对话：';
+      r.appendChild(title);
+      report.forEach(function (line) {
+        var d = document.createElement('div');
+        d.textContent = '· ' + line;
+        r.appendChild(d);
+      });
+      r.classList.remove('hidden');
+      $('go-app').classList.remove('hidden');
+      $('import-btn').disabled = true;
+      renderCurrent();
+    } catch (e) {
+      r.className = 'result error';
+      r.textContent = '导入失败：' + e.message;
+      r.classList.remove('hidden');
+    }
+  });
+
+  window.__legacyImport = { doImport: doImport, parseBundle: parseBundle, mergeArrayById: mergeArrayById };
+  renderCurrent();
+})();
+</script>
+</body>
+</html>

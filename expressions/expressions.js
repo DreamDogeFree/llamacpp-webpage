@@ -3,7 +3,7 @@
  *
  * 开发者新增表情：只需要写一个 expr-xxx.js 文件，调用 BuddyExpressions.register(...)，
  * 然后在 index.html 里加一行 <script src="expressions/expr-xxx.js"></script> 引入即可。
- * 主程序 app.js 通过本接口自动发现表情，不需要改动任何主程序代码。
+ * 主程序（src/）通过本接口自动发现表情，不需要改动任何主程序代码。
  *
  * 表情对象格式（详见 expressions/README 注释或 expr-smile.js 示例）：
  *   {

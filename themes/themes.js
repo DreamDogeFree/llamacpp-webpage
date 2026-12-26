@@ -14,7 +14,7 @@
 
     const STORAGE_KEY = 'llama-frontend-theme-v1';
     const DEFAULT_ID = 'night';
-    const THEME_TRANSITION_MS = 300;
+    const THEME_TRANSITION_MS = 420;
     // 切换瞬间链接样式表的计算值可能还是旧主题，这里用显式底色做遮罩更可靠。
     const THEME_BG = {
         night: '#0B0D14',
@@ -26,6 +26,9 @@
     let transitionSeq = 0;
     let transitionTimer = 0;
     let themeVeil = null;
+    // View Transitions 异步回调的竞态防护：只有最新一次 apply 的回调真正切 DOM
+    let applySeq = 0;
+    let activeVt = null;
 
     /* ===== 多彩主题：背景层 + 交互式动态（点击涟漪 & 推开光斑） ===== */
 
@@ -127,7 +130,16 @@
             colorfulPointerHandler = null;
         }
         const bg = document.querySelector('.bg');
-        if (bg) bg.remove();
+        if (bg) {
+            // 清理每个光斑的回弹定时器，避免卸载后仍持有已移除节点的回调
+            bg.querySelectorAll('.blob').forEach(blob => {
+                if (blob._shoveTimer) {
+                    clearTimeout(blob._shoveTimer);
+                    blob._shoveTimer = null;
+                }
+            });
+            bg.remove();
+        }
     }
 
     /* ===== test 主题：波浪颗粒动态背景（canvas 程序化绘制） =====
@@ -801,16 +813,7 @@
         return THEMES.find(t => t.id === id) || THEMES.find(t => t.id === DEFAULT_ID);
     }
 
-    function apply(id, options) {
-        const theme = find(id);
-        const prev = currentId ? find(currentId) : null;
-        const animate = !(options && options.animate === false)
-            && !!prev && prev.id !== theme.id
-            && !prefersReducedMotion();
-
-        // 必须在变量切换之前加上过渡类，否则 UI 颜色会直接跳到终值。
-        if (animate) document.documentElement.classList.add('theme-transitioning');
-
+    function applyThemeDom(theme, prev, options) {
         if (prev && prev.id !== theme.id && typeof prev.unmount === 'function') {
             try { prev.unmount(); } catch (error) { console.warn('[Theme] unmount failed:', error); }
         }
@@ -824,16 +827,94 @@
             try { theme.mount(); } catch (error) { console.warn('[Theme] mount failed:', error); }
         }
 
-        if (animate) {
-            const bg = THEME_BG[theme.id]
-                || getComputedStyle(document.documentElement).getPropertyValue('--bg-page').trim();
-            reveal(bg);
-        }
-
         if (!options || options.persist !== false) {
             try { localStorage.setItem(STORAGE_KEY, theme.id); } catch { }
         }
         document.dispatchEvent(new CustomEvent('llama-theme-change', { detail: { id: theme.id, theme } }));
+    }
+
+    function resetViewTransition() {
+        if (activeVt) {
+            // 主动结束进行中的过渡，避免启动时抛 "Transition was skipped" 未捕获异常
+            try { activeVt.skipTransition(); } catch (error) { }
+            activeVt = null;
+        }
+    }
+
+    function apply(id, options) {
+        const applyToken = ++applySeq;
+        const theme = find(id);
+        const prev = currentId ? find(currentId) : null;
+        const animate = !(options && options.animate === false)
+            && !!prev && prev.id !== theme.id
+            && !prefersReducedMotion();
+
+        // 连续快速切换时先终止上一次未完成的过渡，防止多个回调乱序
+        // 导致 mount/unmount 不配对（如背景层残留）与 AbortError。
+        resetViewTransition();
+
+        if (!animate) {
+            applyThemeDom(theme, prev, options);
+            return theme;
+        }
+
+        // 优先使用原生 View Transitions API：GPU 直接对真实旧画面与新画面做交叉淡入淡出，
+        // 兼容渐变光晕、Canvas 动态背景与磨砂侧栏，无硬闪与跳色。
+        if (typeof document.startViewTransition === 'function' && document.body) {
+            resetThemeVeil();
+            document.documentElement.classList.remove('theme-transitioning');
+            try {
+                const vt = document.startViewTransition(() => {
+                    // 只有最新一次切换真正写 DOM；被取代的旧过渡回调直接跳过
+                    if (applyToken !== applySeq) return;
+                    applyThemeDom(theme, prev, options);
+                });
+                activeVt = vt;
+                // ready 与 finished 在被新过渡取代时都会 reject，必须都吞掉避免未捕获异常
+                if (vt && vt.ready && typeof vt.ready.catch === 'function') vt.ready.catch(() => {});
+                if (vt && vt.finished && typeof vt.finished.catch === 'function') {
+                    vt.finished.catch(() => {}).then(() => {
+                        if (activeVt === vt) activeVt = null;
+                    });
+                }
+                return theme;
+            } catch {
+                activeVt = null;
+                // 回退到下面的遮罩方案
+            }
+        }
+
+        // 兜底方案：先用旧主题底色盖住当前背景，再切换 DOM/样式表，最后淡出露出新主题。
+        const prevBg = THEME_BG[prev.id]
+            || getComputedStyle(document.documentElement).getPropertyValue('--bg-page').trim()
+            || '#0B0D14';
+        document.documentElement.classList.add('theme-transitioning');
+        resetThemeVeil();
+        const token = ++transitionSeq;
+        if (document.body) {
+            const veil = document.createElement('div');
+            veil.className = 'theme-veil';
+            veil.setAttribute('aria-hidden', 'true');
+            veil.style.background = prevBg;
+            veil.style.opacity = '1';
+            document.body.appendChild(veil);
+            themeVeil = veil;
+            void veil.offsetWidth;
+        }
+
+        applyThemeDom(theme, prev, options);
+
+        if (themeVeil) {
+            requestAnimationFrame(() => {
+                if (token !== transitionSeq || !themeVeil) return;
+                themeVeil.style.opacity = '0';
+            });
+            transitionTimer = setTimeout(() => {
+                if (token === transitionSeq) endThemeTransition();
+            }, THEME_TRANSITION_MS + 60);
+        } else {
+            endThemeTransition();
+        }
         return theme;
     }
 

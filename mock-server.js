@@ -14,6 +14,10 @@
  *   /mock normal   普通流式回答（默认，含 Markdown 与代码块）
  *   /mock think    先 reasoning_content，再 content
  *   /mock tools    模拟 run_command / read_file / write_file 的执行日志流
+ *   /mock thinkleak 正文里混入 <think>…</think> 思考段（验证前端分流不泄露思考）
+ *   /mock buddy    先推 buddy_expression 事件切换伙伴表情，再输出正文
+ *   /mock ask      推 ask_user 选项卡事件并等待前端 POST 答案，再继续输出正文
+ *   /mock faketool 正文里仿写一条无 ⟦tool-ref⟧ 的假工具标记（模型未真调用工具）
  *   /mock error    SSE 中途注入 {"error":...}，随后结束
  *   /mock 500      在建立 SSE 之前直接返回 HTTP 500
  *   /mock hang     卡住场景：只发 keepalive，8 秒后给出超时提示
@@ -34,7 +38,8 @@ const fsp = require('node:fs/promises');
 const { execFile } = require('node:child_process');
 
 // 复用 LlamaTools 目录里已经装好的 express，避免在本目录重复安装依赖。
-const requireFromLlamaTools = createRequire('D:/llama-b12977/LlamaTools/package.json');
+const LLAMA_TOOLS_PACKAGE = process.env.LLAMA_TOOLS_PACKAGE || 'D:/llama-b12977/LlamaTools/package.json';
+const requireFromLlamaTools = createRequire(LLAMA_TOOLS_PACKAGE);
 const express = requireFromLlamaTools('express');
 const { createProxyMiddleware, fixRequestBody } = requireFromLlamaTools('http-proxy-middleware');
 
@@ -44,15 +49,44 @@ const UPSTREAM = String(process.env.UPSTREAM || 'real').toLowerCase() === 'mock'
 const LLAMA_TOOLS_API = process.env.LLAMA_TOOLS_API || 'http://127.0.0.1:8090';
 const LLAMA_WEB_API = process.env.LLAMA_WEB_API || 'http://127.0.0.1:8080';
 let mockSlotsTick = 0;
+let mockMetricsTick = 0;
 const KEEPALIVE_MS = 1500;
 const CHUNK_SIZE = 5;
 const CHUNK_DELAY_MS = 45;
-const WORKSPACE_ROOT = 'E:\\Documents\\MyProjects';
+const WORKSPACE_ROOT = process.env.WORKSPACE_ROOT || 'E:\\Documents\\MyProjects';
+
+// 草稿本镜像同步：本进程以桌面用户身份运行，对 D 盘 LlamaTools 下的镜像目录有写权限，
+// 而 AI（受限账户）对镜像只读、对工作区 .drafts 可写。因此「工作区 -> 镜像」备份与整目录删除放在这里执行。
+let draftsManager = null;
+try {
+    const { createDraftsManager } = require(path.join(path.dirname(LLAMA_TOOLS_PACKAGE), 'drafts-manager.js'));
+    draftsManager = createDraftsManager({
+        workspaceDir: process.env.DRAFTS_WORKSPACE_DIR || path.join(WORKSPACE_ROOT, '.drafts'),
+        mirrorDir: process.env.DRAFTS_MIRROR_DIR || path.join(path.dirname(LLAMA_TOOLS_PACKAGE), '.drafts-mirror'),
+        onLog: msg => console.log(msg)
+    });
+} catch (err) {
+    console.error('[drafts] mirror module unavailable, drafts sync disabled:', err.message);
+}
 
 const app = express();
 
+function isLocalOrigin(origin) {
+    if (!origin) return false;
+    try {
+        const u = new URL(origin);
+        return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
+    } catch {
+        return false;
+    }
+}
+
 app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const origin = req.headers.origin;
+    if (isLocalOrigin(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.status(204).end();
@@ -61,7 +95,7 @@ app.use((req, res, next) => {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const SCENARIOS = new Set(['normal', 'think', 'tools', 'error', '500', 'hang']);
+const SCENARIOS = new Set(['normal', 'think', 'tools', 'thinkleak', 'buddy', 'ask', 'faketool', 'error', '500', 'hang']);
 
 function parseScenario(messages) {
     const lastUser = [...messages].reverse().find(
@@ -130,7 +164,7 @@ const THINK_TEXT = [
 ].join('');
 
 const TOOL_LOG_TEXT = [
-    '\n\n> **[执行终端命令]**（目录：`.`）\n',
+    '\n**[第 1 轮]**\n\n> **[执行终端命令]**（目录：`.`）\n',
     '````powershell\nGet-Content -LiteralPath .\\demo.txt -TotalCount 3\n````\n',
     '> **[实时终端回显]**\n````text\n',
     'line 1: mock alpha\nline 2: mock beta\nline 3: mock gamma\n',
@@ -178,10 +212,53 @@ const THINK_ANSWER_TEXT = [
 ].join('');
 
 const TOOLS_ANSWER_TEXT = [
+    '\n\n> ⚙️ run_command · Get-Content ⟦tool-ref:mock-ref-1⟧\n\n',
     '三个模拟工具都已执行完毕：列目录内容、读取文件、写入文件。\n\n',
     '真实接入 LlamaTools 后，这些日志会以同样的 `reasoning_content` 通道实时推送，',
     '而正文里只会保留模型给出的干净回答。'
 ].join('');
+
+// 模拟"假工具调用"：模型在正文里仿写工具标记，但未真调用工具（无 ⟦tool-ref:...⟧、无工具日志）
+const FAKE_TOOL_TEXT = [
+    '\n\n> ⚙️ write_file · 便签.txt\n\n',
+    '写好了一首原创的同名诗，放在对话里给你看：\n\n',
+    '假如生活欺骗了你，\n不必悲伤，不必哭泣。'
+].join('');
+
+// 模拟"思考泄露"：模型把思考文本连同 <think> 标签直接写进 delta.content
+const THINK_LEAK_SECRET = '用户问我关于工具的问题，我需要先想一想。';
+const THINK_LEAK_TEXT = [
+    '<think>\n',
+    THINK_LEAK_SECRET + '\n',
+    '先列出可用工具：read_file、write_file、run_command。\n',
+    '</think>\n\n',
+    '这是剥离思考后的正式回答，正文里不应该出现思考内容。'
+].join('');
+
+// 模拟后端 set_buddy_expression 工具推送的自定义 SSE 事件
+const BUDDY_ANSWER_TEXT = '已切换伙伴表情：眨眼。';
+
+// 模拟后端 ask_user 工具推送的结构化提问（两道题：单选 + 多选）
+const ASK_QUESTIONS = [
+    {
+        question: '你想用哪种方案继续？',
+        header: '方案',
+        multiSelect: false,
+        options: [
+            { label: '方案 A（推荐）', description: '后端工具 + SSE 事件 + POST 回传' },
+            { label: '方案 B', description: '纯前端文本协议，不改后端' }
+        ]
+    },
+    {
+        question: '需要同时支持哪些能力？',
+        header: '能力',
+        multiSelect: true,
+        options: [
+            { label: '多选', description: '可同时选中多个选项' },
+            { label: '其他补充', description: '可以输入自定义文本' }
+        ]
+    }
+];
 
 function jsonCompletion(model, content, reasoningContent) {
     const message = { role: 'assistant', content };
@@ -205,7 +282,7 @@ function jsonCompletion(model, content, reasoningContent) {
 app.get('/api/perf/slots', async (req, res) => {
     if (UPSTREAM === 'real') {
         try {
-            const upstream = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(3000) });
+            const upstream = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(5000) });
             if (!upstream.ok) throw new Error('HTTP ' + upstream.status);
             const json = await upstream.json();
             return res.json(json);
@@ -227,13 +304,157 @@ app.get('/api/perf/slots', async (req, res) => {
     }]);
 });
 
+// 上下文用量构成：real 模式代理到 8090 的精确计量；mock 模式给固定假数据
+app.get('/api/perf/context', async (req, res) => {
+    if (UPSTREAM === 'real') {
+        try {
+            const upstream = await fetch(LLAMA_TOOLS_API + '/api/perf/context', { signal: AbortSignal.timeout(4000) });
+            if (!upstream.ok) throw new Error('HTTP ' + upstream.status);
+            return res.json(await upstream.json());
+        } catch (error) {
+            return res.status(502).json({ ok: false, error: { message: 'context upstream unavailable', detail: error.message } });
+        }
+    }
+    const mockTokens = { skill: 2400, expert: 380, system: 620, user: 1800, assistant: 2600, reasoning: 1400, toolLog: 1700, template: 260 };
+    const total = Object.values(mockTokens).reduce((a, b) => a + b, 0);
+    const pct = {};
+    for (const [k, v] of Object.entries(mockTokens)) pct[k] = +(v * 100 / total).toFixed(2);
+    return res.json({ ok: true, total, sixTotal: total - mockTokens.template, tokens: mockTokens, pct, at: Date.now(), exactTotal: true });
+});
+
+// ===== 性能采集器（移植自 ai_related/data_collected_project/collector.py，8765）=====
+// 按需采集：前端每 500ms 轮询一次，每次请求实时算一次；TPS 用上次请求时间差分。
+// 返回结构与原 8765 完全一致：{busy, slots, tps, gen_total, gpu_used, gpu_total}
+const perfCollectorState = {
+    prevDec: {},      // slot id -> 上次 n_decoded
+    prevBusy: 0,
+    genTotal: 0,
+    lastT: null
+};
+let gpuCache = { gpu_used: null, gpu_total: null, at: 0 };
+let gpuInFlight = null;
+// 与原 8765 engine.get_history() 对齐：返回 [{t, busy, slots, ...}, ...] 历史数组
+const perfMetricsHistory = [];
+const PERF_HISTORY_MAX = 120;
+
+function collectGpuMemory() {
+    // 显存变化慢，缓存 2s 避免每次轮询都起子进程；同时对并发请求做 in-flight 去重
+    if (Date.now() - gpuCache.at < 2000) return Promise.resolve(gpuCache);
+    if (gpuInFlight) return gpuInFlight;
+    gpuInFlight = new Promise(resolve => {
+        execFile('nvidia-smi',
+            ['--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'],
+            { timeout: 1000 }, (error, stdout) => {
+                if (!error && stdout) {
+                    const first = String(stdout).trim().split(/\r?\n/)[0] || '';
+                    const parts = first.split(',').map(s => s.trim());
+                    if (parts.length >= 2 && Number.isFinite(Number(parts[0])) && Number.isFinite(Number(parts[1]))) {
+                        gpuCache = { gpu_used: Number(parts[0]), gpu_total: Number(parts[1]), at: Date.now() };
+                    }
+                }
+                gpuInFlight = null;
+                resolve(gpuCache);
+            });
+    });
+    return gpuInFlight;
+}
+
+let metricsInFlight = null;
+
+function collectMetrics() {
+    if (metricsInFlight) return metricsInFlight;
+    metricsInFlight = collectMetricsImpl().finally(() => {
+        metricsInFlight = null;
+    });
+    return metricsInFlight;
+}
+
+async function collectMetricsImpl() {
+    let slots = [];
+    if (UPSTREAM === 'real') {
+        try {
+            const r = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(5000) });
+            if (r.ok) slots = await r.json();
+        } catch { }
+    } else {
+        // mock 模式：合成一个正在生成的 slot，n_decoded 每 tick 增长
+        mockMetricsTick++;
+        slots = [{
+            id: 0,
+            is_processing: true,
+            next_token: { n_decoded: mockMetricsTick * 12 }
+        }];
+    }
+    if (!Array.isArray(slots)) slots = [];
+
+    const busy = slots.filter(s => s && s.is_processing).length;
+    const st = perfCollectorState;
+
+    // 轮次检测：空闲 -> 忙碌，累计清零
+    if (st.prevBusy === 0 && busy > 0) {
+        st.genTotal = 0;
+        st.prevDec = {};
+    }
+
+    // 逐 slot 计算新增 token（兼容 next_token 为对象或数组）
+    let tickNew = 0;
+    const currentIds = new Set();
+    for (const s of slots) {
+        if (!s) continue;
+        const sid = s.id;
+        currentIds.add(sid);
+        let nt = s.next_token;
+        if (Array.isArray(nt)) nt = nt[0];
+        if (nt && Number.isFinite(nt.n_decoded)) {
+            const d = nt.n_decoded;
+            const p = st.prevDec[sid] || 0;
+            tickNew += d >= p ? d - p : d;
+            st.prevDec[sid] = d;
+        }
+    }
+    // 清理已消失的 slot
+    for (const sid of Object.keys(st.prevDec)) {
+        if (!currentIds.has(Number(sid)) && !currentIds.has(sid)) delete st.prevDec[sid];
+    }
+
+    st.genTotal += tickNew;
+    const now = Date.now();
+    const dt = st.lastT != null ? (now - st.lastT) / 1000 : 0;
+    const tps = dt > 0 ? (tickNew / dt) : 0;
+    st.prevBusy = busy;
+    st.lastT = now;
+
+    const gpu = await collectGpuMemory();
+    const point = {
+        t: now / 1000,
+        busy,
+        slots: slots.length,
+        tps: Math.round(tps * 10) / 10,
+        gen_total: st.genTotal,
+        gpu_used: gpu.gpu_used,
+        gpu_total: gpu.gpu_total
+    };
+    perfMetricsHistory.push(point);
+    if (perfMetricsHistory.length > PERF_HISTORY_MAX) perfMetricsHistory.shift();
+    return perfMetricsHistory;
+}
+
+app.get('/api/perf/metrics', async (req, res) => {
+    try {
+        res.json(await collectMetrics());
+    } catch (error) {
+        res.status(500).json({ error: { message: 'metrics collection failed', detail: error.message } });
+    }
+});
+
 app.get('/health', async (req, res) => {
     // 探测真实模型（llama.cpp 8080）是否在线，与网关自身状态分开上报。
     // 前端据此显示"已连接 / 未连接"。mock 模式没有真实模型，视为在线。
     let modelOk = true;
     if (UPSTREAM === 'real') {
         try {
-            const r = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(1500) });
+            // 与 /api/perf/slots 一致用 3s：模型繁忙（图重分配/上下文压缩）时 1.5s 易误判离线
+            const r = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(3000) });
             modelOk = r.ok;
         } catch {
             modelOk = false;
@@ -277,17 +498,54 @@ if (UPSTREAM === 'real') {
     };
     app.post('/v1/chat/completions', createProxyMiddleware(proxyOptions));
     app.get('/v1/models', createProxyMiddleware(proxyOptions));
+    app.post('/v1/ask-user/answer', createProxyMiddleware(proxyOptions));
 } else {
 app.use(express.json({ limit: '10mb' }));
 app.get('/v1/models', (req, res) => {
     const now = Math.floor(Date.now() / 1000);
+    // 与前端 src/core/config.js 的 MODEL_OPTIONS alias 保持一致（qwen / game / inkling / nanbeige）
     res.json({
         object: 'list',
         data: [
             { id: 'qwen', object: 'model', created: now, owned_by: 'mock' },
-            { id: 'llama3', object: 'model', created: now, owned_by: 'mock' }
+            { id: 'game', object: 'model', created: now, owned_by: 'mock' },
+            { id: 'inkling', object: 'model', created: now, owned_by: 'mock' },
+            { id: 'nanbeige', object: 'model', created: now, owned_by: 'mock' }
         ]
     });
+});
+
+// mock 模式下的 ask_user 答案回传：与真实后端 /v1/ask-user/answer 同契约
+const mockAskPending = new Map();
+app.post('/v1/ask-user/answer', (req, res) => {
+    const body = req.body || {};
+    const id = typeof body.id === 'string' ? body.id : '';
+    const entry = mockAskPending.get(id);
+    if (!entry) {
+        return res.status(404).json({ ok: false, error: 'Unknown or expired question id' });
+    }
+    if (body.cancelled === true) {
+        entry.resolve({ cancelled: true, reason: 'user_cancelled' });
+        return res.json({ ok: true, cancelled: true });
+    }
+    const rawAnswers = Array.isArray(body.answers) ? body.answers : [];
+    const answers = {};
+    ASK_QUESTIONS.forEach((q, index) => {
+        const raw = rawAnswers[index];
+        let value = '';
+        if (raw && typeof raw === 'object') {
+            const labels = Array.isArray(raw.selected)
+                ? raw.selected.map(s => String(s || '').trim()).filter(Boolean).join(', ')
+                : '';
+            const other = typeof raw.other === 'string' ? raw.other.trim() : '';
+            value = labels && other ? `${labels}；补充：${other}` : (labels || other);
+        } else if (typeof raw === 'string') {
+            value = raw.trim();
+        }
+        answers[q.question] = value;
+    });
+    entry.resolve({ answers });
+    return res.json({ ok: true });
 });
 
 app.post('/v1/chat/completions', async (req, res) => {
@@ -316,6 +574,18 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
         if (scenario === 'tools') {
             return res.json(jsonCompletion(model, TOOLS_ANSWER_TEXT, TOOL_LOG_TEXT));
+        }
+        if (scenario === 'thinkleak') {
+            return res.json(jsonCompletion(model, THINK_LEAK_TEXT));
+        }
+        if (scenario === 'buddy') {
+            return res.json(jsonCompletion(model, BUDDY_ANSWER_TEXT));
+        }
+        if (scenario === 'ask') {
+            return res.json(jsonCompletion(model, 'mock ask 场景需要流式模式'));
+        }
+        if (scenario === 'faketool') {
+            return res.json(jsonCompletion(model, FAKE_TOOL_TEXT));
         }
         return res.json(jsonCompletion(model, pickAnswerText(scenario, messages)));
     }
@@ -371,7 +641,8 @@ app.post('/v1/chat/completions', async (req, res) => {
             object: 'chat.completion.chunk',
             created: state.created,
             model: state.model,
-            choices: [{ index: 0, delta: {}, finish_reason: finishReason }]
+            choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+            ...(finishReason === 'stop' ? { timings: { prompt_n: 512, prompt_ms: 860, predicted_n: 256, predicted_ms: 3240 } } : {})
         });
         res.write('data: [DONE]\n\n');
         res.end();
@@ -423,6 +694,50 @@ app.post('/v1/chat/completions', async (req, res) => {
             return finish();
         }
 
+        if (scenario === 'thinkleak') {
+            const ok = await emitText(sendDelta, THINK_LEAK_TEXT, () => disconnected);
+            if (!ok) return;
+            return finish();
+        }
+
+        if (scenario === 'buddy') {
+            sendFrame({ buddy_expression: 'wink' });
+            const ok = await emitText(sendDelta, BUDDY_ANSWER_TEXT, () => disconnected);
+            if (!ok) return;
+            return finish();
+        }
+
+        if (scenario === 'ask') {
+            const askId = `ask_mock_${Date.now()}`;
+            sendFrame({ ask_user: { id: askId, questions: ASK_QUESTIONS } });
+            const outcome = await new Promise(resolve => {
+                const timer = setTimeout(() => {
+                    mockAskPending.delete(askId);
+                    resolve({ cancelled: true, reason: 'timeout' });
+                }, 15000);
+                mockAskPending.set(askId, {
+                    resolve: value => {
+                        clearTimeout(timer);
+                        mockAskPending.delete(askId);
+                        resolve(value);
+                    }
+                });
+            });
+            if (disconnected) return;
+            const summary = outcome.cancelled
+                ? `（提问已取消：${outcome.reason || 'cancelled'}）`
+                : Object.entries(outcome.answers || {}).map(([q, a]) => `- ${q} → ${a}`).join('\n');
+            const ok = await emitText(sendDelta, `已收到你的回答：\n\n${summary}\n\n继续生成后续正文。`, () => disconnected);
+            if (!ok) return;
+            return finish();
+        }
+
+        if (scenario === 'faketool') {
+            const ok = await emitText(sendDelta, FAKE_TOOL_TEXT, () => disconnected);
+            if (!ok) return;
+            return finish();
+        }
+
         const ok = await emitText(sendDelta, pickAnswerText(scenario, messages), () => disconnected);
         if (!ok) return;
         return finish();
@@ -448,64 +763,56 @@ function resolveWorkspacePath(inputPath) {
     return { target, relative: relative.split(path.sep).join('/') };
 }
 
+async function isWithinRealRoot(target) {
+    try {
+        const [realRoot, realTarget] = await Promise.all([
+            fsp.realpath(WORKSPACE_ROOT),
+            fsp.realpath(target)
+        ]);
+        const relative = path.relative(realRoot, realTarget);
+        return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+    } catch {
+        return false;
+    }
+}
+
 function joinRelative(parent, name) {
     if (!parent) return name;
     return parent.replace(/\/$/, '') + '/' + name;
 }
 
-function listDirectory(targetDir, relativePath) {
-    // 中文路径通过环境变量传入，避免拼进 -Command 时被命令行编码破坏；
-    // 同时强制 PowerShell 以 UTF-8 输出，避免中文文件名按 ANSI/OEM 回传后乱码。
-    const script = [
-        '$OutputEncoding = [System.Text.Encoding]::UTF8;',
-        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
-        '$items = @(Get-ChildItem -LiteralPath $env:LLAMA_TARGET_DIR -Force |',
-        '  Where-Object { ($_.Attributes -band [IO.FileAttributes]::Hidden) -eq 0 } |',
-        '  ForEach-Object { [pscustomobject]@{',
-        '    name = $_.Name;',
-        '    type = if ($_.PSIsContainer) { \'dir\' } else { \'file\' };',
-        '    size = $_.Length;',
-        '    mtime = $_.LastWriteTimeUtc.ToString(\'o\')',
-        '  } })',
-        '; ConvertTo-Json -InputObject $items -Compress'
-    ].join(' ');
+async function listDirectory(targetDir, relativePath) {
+    const dirents = await fsp.readdir(targetDir, { withFileTypes: true });
+    const entries = relativePath
+        ? [{ name: '..', type: 'dir', path: path.posix.dirname(relativePath) === '.' ? '' : path.posix.dirname(relativePath) }]
+        : [];
 
-    return new Promise((resolve, reject) => {
-        execFile(
-            'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-            ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-            {
-                windowsHide: true,
-                maxBuffer: 4 * 1024 * 1024,
-                env: { ...process.env, LLAMA_TARGET_DIR: targetDir }
-            },
-            (error, stdout) => {
-                if (error) return reject(error);
-                let items;
-                try {
-                    items = JSON.parse(String(stdout).replace(/^\uFEFF/, '').trim() || '[]');
-                } catch {
-                    return reject(new Error('failed to parse directory listing'));
-                }
-                if (!Array.isArray(items)) items = [items];
+    const items = await Promise.all(dirents.map(async dirent => {
+        const fullPath = path.join(targetDir, dirent.name);
+        let type = dirent.isDirectory() ? 'dir' : 'file';
+        let size = 0;
+        let mtime = '';
+        try {
+            const stat = await fsp.stat(fullPath);
+            type = stat.isDirectory() ? 'dir' : 'file';
+            size = type === 'file' ? stat.size : 0;
+            mtime = stat.mtime.toISOString();
+        } catch {
+            return null;
+        }
+        return {
+            name: dirent.name,
+            type,
+            size,
+            mtime,
+            path: joinRelative(relativePath, dirent.name)
+        };
+    }));
 
-                const entries = relativePath
-                    ? [{ name: '..', type: 'dir', path: path.posix.dirname(relativePath) === '.' ? '' : path.posix.dirname(relativePath) }]
-                    : [];
-
-                for (const item of items) {
-                    entries.push({
-                        name: item.name,
-                        type: item.type,
-                        size: item.type === 'file' ? item.size : 0,
-                        mtime: item.mtime,
-                        path: joinRelative(relativePath, item.name)
-                    });
-                }
-                resolve(entries);
-            }
-        );
-    });
+    for (const item of items) {
+        if (item) entries.push(item);
+    }
+    return entries;
 }
 
 app.get('/api/files', async (req, res) => {
@@ -515,6 +822,9 @@ app.get('/api/files', async (req, res) => {
     }
 
     try {
+        if (!(await isWithinRealRoot(resolved.target))) {
+            return res.json({ root: WORKSPACE_ROOT, path: resolved.relative, exists: false, entries: [] });
+        }
         await fsp.access(resolved.target);
         const entries = await listDirectory(resolved.target, resolved.relative);
         return res.json({
@@ -534,9 +844,11 @@ app.get('/api/files', async (req, res) => {
 });
 
 // 目录变更监听：前端给每个已加载目录订阅一次，文件移动/新建/删除后即时刷新目录树。
-app.get('/api/files/watch', (req, res) => {
+app.get('/api/files/watch', async (req, res) => {
     const resolved = resolveWorkspacePath(req.query.path);
-    if (!resolved) return res.status(400).json({ error: 'invalid path' });
+    if (!resolved || !(await isWithinRealRoot(resolved.target))) {
+        return res.status(400).json({ error: 'invalid path' });
+    }
 
     res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -550,6 +862,16 @@ app.get('/api/files/watch', (req, res) => {
     let debounceTimer = null;
     let keepaliveTimer = null;
     let closed = false;
+
+    const safeWrite = chunk => {
+        if (closed || res.writableEnded || res.destroyed) return false;
+        try {
+            res.write(chunk);
+            return true;
+        } catch {
+            return false;
+        }
+    };
 
     const cleanup = () => {
         if (closed) return;
@@ -568,7 +890,7 @@ app.get('/api/files/watch', (req, res) => {
             debounceTimer = null;
             if (closed) return;
             const payload = JSON.stringify({ path: resolved.relative });
-            res.write(`event: change\ndata: ${payload}\n\n`);
+            safeWrite(`event: change\ndata: ${payload}\n\n`);
         }, 200);
     };
 
@@ -576,14 +898,14 @@ app.get('/api/files/watch', (req, res) => {
         watcher = fs.watch(resolved.target, { persistent: false }, () => schedule());
         watcher.on('error', schedule);
     } catch {
-        res.write('event: error\ndata: {}\n\n');
+        safeWrite('event: error\ndata: {}\n\n');
         cleanup();
-        res.end();
+        if (!res.writableEnded) res.end();
         return;
     }
 
     keepaliveTimer = setInterval(() => {
-        if (!closed) res.write(': keepalive\n\n');
+        safeWrite(': keepalive\n\n');
     }, 15000);
 
     req.on('close', cleanup);
@@ -607,6 +929,9 @@ app.get('/api/file', async (req, res) => {
     }
 
     try {
+        if (!(await isWithinRealRoot(resolved.target))) {
+            return res.json({ path: resolved.relative, exists: false });
+        }
         const stat = await fsp.stat(resolved.target);
         if (!stat.isFile()) {
             return res.json({ path: resolved.relative, exists: false });
@@ -640,9 +965,9 @@ app.get('/api/file', async (req, res) => {
     }
 });
 
-app.get('/api/file/watch', (req, res) => {
+app.get('/api/file/watch', async (req, res) => {
     const resolved = resolveWorkspacePath(req.query.path);
-    if (!resolved) {
+    if (!resolved || !(await isWithinRealRoot(resolved.target))) {
         return res.status(400).json({ error: 'invalid path' });
     }
 
@@ -660,6 +985,16 @@ app.get('/api/file/watch', (req, res) => {
     let debounceTimer = null;
     let keepaliveTimer = null;
     let closed = false;
+
+    const safeWrite = chunk => {
+        if (closed || res.writableEnded || res.destroyed) return false;
+        try {
+            res.write(chunk);
+            return true;
+        } catch {
+            return false;
+        }
+    };
 
     const cleanup = () => {
         if (closed) return;
@@ -681,11 +1016,11 @@ app.get('/api/file/watch', (req, res) => {
                 size: stat.size,
                 mtime: stat.mtime.toISOString()
             });
-            res.write(`event: change\ndata: ${payload}\n\n`);
+            safeWrite(`event: change\ndata: ${payload}\n\n`);
         } catch {
-            res.write('event: remove\ndata: {}\n\n');
+            safeWrite('event: remove\ndata: {}\n\n');
             cleanup();
-            res.end();
+            if (!res.writableEnded) res.end();
         }
     };
 
@@ -706,24 +1041,95 @@ app.get('/api/file/watch', (req, res) => {
         });
         watcher.on('error', () => schedule());
     } catch {
-        res.write('event: remove\ndata: {}\n\n');
+        safeWrite('event: remove\ndata: {}\n\n');
         cleanup();
-        res.end();
+        if (!res.writableEnded) res.end();
         return;
     }
 
     keepaliveTimer = setInterval(() => {
-        if (closed) return;
-        res.write(': keepalive\n\n');
+        safeWrite(': keepalive\n\n');
     }, 15000);
 
     req.on('close', cleanup);
     res.on('close', cleanup);
 });
 
+// ---- 草稿本查询与删除接口（只暴露工作区相对路径，绝不向调用方泄露镜像物理路径） ----
+app.get('/api/drafts/info', (req, res) => {
+    if (!draftsManager) return res.status(503).json({ ok: false, error: 'drafts manager unavailable' });
+    const convId = typeof req.query.conv_id === 'string' ? req.query.conv_id.trim() : '';
+    if (!draftsManager.isValidConvId(convId)) {
+        return res.status(400).json({ ok: false, error: 'invalid conv_id' });
+    }
+    return res.json({
+        ok: true,
+        conv_id: convId,
+        dir: `.drafts/${convId}/`,
+        files: draftsManager.listFiles(convId)
+    });
+});
+
+app.post('/api/drafts/delete', express.json({ limit: '64kb' }), async (req, res) => {
+    if (!draftsManager) return res.status(503).json({ ok: false, error: 'drafts manager unavailable' });
+    const convId = req.body && typeof req.body.conv_id === 'string' ? req.body.conv_id.trim() : '';
+    if (!draftsManager.isValidConvId(convId)) {
+        return res.status(400).json({ ok: false, error: 'invalid conv_id' });
+    }
+    try {
+        // deleteConversationDrafts 内部严格串行：先删镜像子文件夹，确认删掉后再删工作区子文件夹
+        const result = await draftsManager.deleteConversationDrafts(convId);
+        return res.json(result);
+    } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+    }
+});
+
+// 旧数据自动迁移文件：只允许同源页面读取（去掉 CORS 通配头，避免其它网页跨域读取私人对话备份），
+// 不通过 express.static 暴露。
+app.get('/legacy-backup.json', (req, res, next) => {
+    res.removeHeader('Access-Control-Allow-Origin');
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(path.join(__dirname, 'legacy-backup.json'), err => {
+        if (err) next();
+    });
+});
+
+const BLOCKED_STATIC_PATHS = new Set([
+    '/mock-server.js',
+    '/start.bat',
+    '/legacy-export.html',
+    '/legacy-import.html',
+    '/legacy-backup.json',
+    '/package.json',
+    '/package-lock.json',
+    '/eslint.config.mjs'
+]);
+const BLOCKED_STATIC_PREFIXES = ['/scripts/', '/node_modules/'];
+app.use((req, res, next) => {
+    let decoded;
+    try {
+        decoded = decodeURIComponent(req.path || '');
+    } catch {
+        return res.status(400).end();
+    }
+    const normalized = path.posix.normalize(decoded.replace(/\\/g, '/')).toLowerCase();
+    if (
+        BLOCKED_STATIC_PATHS.has(normalized)
+        || BLOCKED_STATIC_PREFIXES.some(prefix => normalized.startsWith(prefix))
+        || normalized.endsWith('.bak')
+        || normalized.split('/').some(seg => seg.startsWith('.'))
+    ) {
+        return res.status(404).end();
+    }
+    next();
+});
 app.use(express.static(path.join(__dirname), { index: 'index.html' }));
 
 app.listen(PORT, HOST, () => {
+    if (draftsManager && process.env.DRAFTS_SYNC !== 'off') {
+        draftsManager.startMirrorBackup();
+    }
     console.log(`LlamaTools Frontend Gateway running at http://${HOST}:${PORT}`);
     console.log(`Static dir: ${__dirname}`);
     console.log(`Upstream: ${UPSTREAM}${UPSTREAM === 'real' ? ' -> ' + LLAMA_TOOLS_API : ''}`);

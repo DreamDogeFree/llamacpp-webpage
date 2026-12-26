@@ -48,6 +48,7 @@ html[data-theme="soda"] {
   --muted-2: #749587;
   --muted-3: #587568;
   --muted-4: #446055;
+  --tool-hint-color: #88B09B;
 
   /* 强调色：荧光汽水绿 */
   --accent-1: #00FF66;

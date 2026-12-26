@@ -1,0 +1,187 @@
+/* ============ 侧边栏 ============ */
+.sidebar {
+  position: relative;
+  z-index: 40;
+  width: 292px;
+  min-width: 292px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 8px;
+  background-color: var(--glass);
+  background-image: linear-gradient(150deg,
+    rgba(255, 255, 255, .10) 0%,
+    rgba(255, 255, 255, .03) 38%,
+    rgba(255, 255, 255, .00) 68%,
+    rgba(255, 255, 255, .04) 100%);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  border-right: 1px solid var(--w-12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .12),
+    inset -1px 0 0 rgba(255, 255, 255, .06);
+  transition: width .18s ease, min-width .18s ease, padding .18s ease;
+}
+/* 磨砂表面颗粒纹理：与聊天气泡同款 fractalNoise，不拦截点击 */
+.sidebar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: .16;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='linear' slope='2' intercept='-0.5'/%3E%3CfeFuncG type='linear' slope='2' intercept='-0.5'/%3E%3CfeFuncB type='linear' slope='2' intercept='-0.5'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+/* 保证内容清晰位于颗粒层之上，同时 .workspace-bar 层级高于树列表以防下拉菜单被遮挡 */
+.sidebar > * { position: relative; z-index: 1; }
+.sidebar > .workspace-bar { z-index: 5; }
+
+.sidebar.collapsed {
+  width: 56px;
+  min-width: 56px;
+  padding: 12px 4px;
+}
+/* 窄宽度下展开侧栏：以浮层抽屉覆盖在主区域上，不挤压主界面宽度 */
+.wrap.sidebar-overlay::before {
+  content: '';
+  width: 56px;
+  min-width: 56px;
+  flex-shrink: 0;
+}
+.sidebar.overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  z-index: 60;
+}
+.sidebar.overlay-open {
+  backdrop-filter: blur(28px) saturate(145%);
+  -webkit-backdrop-filter: blur(28px) saturate(145%);
+  border-right-color: var(--w-14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .14),
+    inset -1px 0 0 rgba(255, 255, 255, .10),
+    12px 0 36px rgba(0, 0, 0, .45);
+}
+.sidebar.collapsed .sidebar-spacer,
+.sidebar.collapsed .workspace-bar,
+.sidebar.collapsed #workspace-tree,
+.sidebar.collapsed .sidebar-divider { display: none; }
+.sidebar.collapsed .sidebar-header { justify-content: center; padding: 8px 0 18px; }
+.sidebar.collapsed .sidebar-brand { display: none; }
+/* 收起态：展开按钮下保留新建对话按钮（仅图标） */
+.sidebar.collapsed #new-chat-btn {
+  width: 40px; height: 40px;
+  margin: 0 auto;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+  font-size: 0;
+  border-radius: 10px;
+}
+.sidebar.collapsed #new-chat-btn svg { width: 18px; height: 18px; }
+/* 收起态：底部保留头像，头像上方为设置按钮 */
+.sidebar.collapsed .sidebar-footer {
+  margin-top: auto;
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-radius: 10px;
+  cursor: default;
+}
+.sidebar.collapsed .sidebar-footer:hover { background: transparent; }
+.sidebar.collapsed .account-info { display: none; }
+.sidebar.collapsed .avatar { width: 34px; height: 34px; }
+.sidebar.collapsed .sidebar-footer .icon-btn { width: 34px; height: 34px; }
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 18px 10px;
+}
+/* [临时定位] Gemini 商标与文字暂时加回原位，方便后续替换品牌 */
+.sidebar-brand {
+  display: flex; align-items: center; gap: 10px;
+  font-size: 20px; font-weight: 600;
+  color: var(--text-1);
+}
+.brand-logo { width: 26px; height: 26px; }
+.header-icons { display: flex; gap: 4px; }
+.icon-btn {
+  width: 36px; height: 36px;
+  border: none; background: transparent;
+  border-radius: 50%;
+  color: var(--muted-1);
+  font-size: 16px;
+  cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  transition: background .15s;
+}
+.icon-btn:hover { background: var(--w-10); }
+
+.sidebar-divider { height: 1px; background: var(--w-09); margin: 12px 4px; flex-shrink: 0; }
+/* 工作区小工具栏：不用圆角块，改由上下两条横线分隔 */
+.workspace-bar {
+  position: relative;
+  display: flex; align-items: center; gap: 4px;
+  padding: 10px 4px; margin: 12px 4px;
+  border-top: 1px solid var(--w-09);
+  border-bottom: 1px solid var(--w-09);
+  background: transparent;
+  flex-shrink: 0;
+  transition: border-color .24s ease;
+}
+.workspace-bar.search-mode {
+  border-top-color: var(--indigo-line);
+  border-bottom-color: var(--indigo-line);
+}
+.workspace-bar .label {
+  flex: 1; min-width: 0; max-width: 300px;
+  font-size: 12.5px; color: var(--muted-2); padding-left: 4px;
+  opacity: 1; overflow: hidden; white-space: nowrap;
+  transition: opacity .14s ease, max-width .22s ease, flex-grow .22s ease;
+}
+.workspace-bar .icon-btn { width: 26px; height: 26px; border-radius: 6px; }
+.workspace-bar .icon-btn svg { width: 15px; height: 15px; }
+.workspace-bar .workspace-extra-btn {
+  flex: 0 0 26px; opacity: 1;
+  transition: opacity .14s ease, flex-basis .22s ease, width .22s ease;
+}
+.workspace-bar.search-mode .label {
+  flex-grow: 0; max-width: 0; opacity: 0; pointer-events: none;
+}
+.workspace-bar.search-mode .workspace-extra-btn {
+  flex-basis: 0; width: 0; opacity: 0; overflow: hidden; pointer-events: none;
+}
+.workspace-bar.search-mode #workspace-search-btn {
+  position: absolute; left: 6px; top: 50%; transform: translateY(-50%);
+}
+.workspace-search-input {
+  flex: 0 0 auto; width: 0; max-width: 0; height: 28px;
+  padding: 0; box-sizing: border-box;
+  background: transparent; border: none; outline: none;
+  color: var(--text-1); font-size: 13.5px; font-family: inherit;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: width .24s ease, max-width .24s ease, padding .24s ease,
+              opacity .16s ease, visibility 0s linear .24s;
+}
+.workspace-bar.search-mode .workspace-search-input {
+  width: 220px; max-width: 220px; padding: 0 30px;
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transition: width .24s ease, max-width .24s ease, padding .24s ease,
+              opacity .18s ease .06s, visibility 0s;
+}
+.workspace-search-input::placeholder { color: var(--muted-1); }
+.workspace-clear-btn {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%) scale(.85);
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity .16s ease, transform .2s ease, visibility 0s linear .24s;
+}
+.workspace-bar.search-mode .workspace-clear-btn {
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transform: translateY(-50%) scale(1);
+  transition: opacity .18s ease .08s, transform .2s ease, visibility 0s;
+}

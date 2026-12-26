@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>旧数据导出 · llama-frontend</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; padding: 32px 16px;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: #0b0d14; color: #e6e8ef;
+    display: flex; justify-content: center; align-items: flex-start;
+  }
+  .card {
+    width: min(760px, 100%); padding: 26px 28px 24px;
+    background: #141826; border: 1px solid rgba(255,255,255,.09);
+    border-radius: 16px; box-shadow: 0 18px 50px rgba(0,0,0,.45);
+  }
+  h1 { margin: 0 0 6px; font-size: 19px; font-weight: 600; }
+  h1 .tag {
+    display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 500; vertical-align: middle;
+    background: rgba(139,156,245,.16); color: #aab6ff; border: 1px solid rgba(139,156,245,.35);
+  }
+  .sub { margin: 0 0 18px; font-size: 13px; line-height: 1.7; color: #9aa3b8; }
+  .banner {
+    margin: 0 0 16px; padding: 10px 12px; border-radius: 10px; font-size: 13px; line-height: 1.6;
+    background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.35); color: #fbd38d;
+  }
+  .banner.hidden { display: none; }
+  .summary {
+    padding: 14px 16px; border-radius: 12px; font-size: 13.5px; line-height: 1.9;
+    background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.07);
+  }
+  .summary.ok { border-color: rgba(16,185,129,.35); background: rgba(16,185,129,.08); }
+  .summary.bad { border-color: rgba(239,68,68,.35); background: rgba(239,68,68,.08); }
+  .summary b { color: #fff; font-weight: 600; }
+  .keys { margin-top: 8px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; color: #8f9ab5; word-break: break-all; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0 12px; }
+  button {
+    padding: 9px 16px; border-radius: 9px; border: 1px solid rgba(255,255,255,.14);
+    background: rgba(255,255,255,.06); color: #e6e8ef; font-size: 13.5px; cursor: pointer;
+    font-family: inherit; transition: background .15s, border-color .15s;
+  }
+  button:hover:not(:disabled) { background: rgba(255,255,255,.12); }
+  button.primary { background: #5b6ee1; border-color: #6d7ff0; color: #fff; }
+  button.primary:hover:not(:disabled) { background: #6b7cf0; }
+  button:disabled { opacity: .45; cursor: default; }
+  textarea {
+    width: 100%; height: 150px; margin-top: 4px; padding: 10px 12px; resize: vertical;
+    border-radius: 10px; border: 1px solid rgba(255,255,255,.1);
+    background: #0e1220; color: #b9c2d8; font-family: Consolas, ui-monospace, monospace; font-size: 12px; line-height: 1.55;
+  }
+  .steps { margin-top: 18px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.08); font-size: 13px; line-height: 1.9; color: #9aa3b8; }
+  .steps b { color: #dfe4f2; }
+  .steps code { padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,.07); font-family: Consolas, ui-monospace, monospace; font-size: 12px; color: #c7d0ea; }
+  .toast { margin-top: 8px; font-size: 12.5px; color: #6ee7b7; min-height: 18px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>旧数据导出 <span class="tag">file:// 源</span></h1>
+  <p class="sub">
+    旧版页面是双击 <code>index.html</code> 以 <code>file://</code> 打开的，浏览器把对话存在 <b>file:// 源</b> 的 localStorage 里；
+    新版经 <code>http://127.0.0.1:8091</code> 访问，属于另一个源，所以看不到旧数据。<br>
+    本页在 <code>file://</code> 下打开时能读到那份旧数据，并把它打包成 JSON 供导入使用（只读取，不修改任何数据）。
+  </p>
+  <div class="banner hidden" id="protocol-banner"></div>
+  <div class="summary" id="summary">正在读取…</div>
+  <div class="actions">
+    <button type="button" class="primary" id="download-btn" disabled>下载备份 JSON</button>
+    <button type="button" id="copy-btn" disabled>复制 JSON</button>
+  </div>
+  <textarea id="json-out" readonly spellcheck="false" placeholder="导出的 JSON 会显示在这里…"></textarea>
+  <div class="toast" id="toast"></div>
+  <div class="steps">
+    <b>下一步：</b><br>
+    1. 点「下载备份 JSON」，把 <code>llama-legacy-backup-*.json</code> 保存到任意位置；<br>
+    2. 回到项目目录，双击 <code>start.bat</code> 启动并打开新版页面；<br>
+    3. 在浏览器打开 <code>http://127.0.0.1:8091/legacy-import.html</code>，选择刚才的 JSON 完成导入；<br>
+    4. 导入完成后点「进入应用」，旧对话就会出现在侧边栏里。
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var PREFIX = 'llama-frontend-';
+  var $ = function (id) { return document.getElementById(id); };
+
+  function collect() {
+    var data = {};
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(PREFIX) === 0) {
+          var v = localStorage.getItem(k);
+          if (v !== null) data[k] = v;
+        }
+      }
+    } catch (e) { /* localStorage 不可用时返回空 */ }
+    return data;
+  }
+
+  function parse(s) { try { return JSON.parse(s); } catch (e) { return null; } }
+
+  function buildBundle() {
+    return {
+      app: 'llama-frontend',
+      kind: 'legacy-localstorage-backup',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      sourceOrigin: location.protocol === 'file:' ? 'file://' : location.origin,
+      data: collect()
+    };
+  }
+
+  function summarize(data) {
+    var keys = Object.keys(data);
+    if (!keys.length) return null;
+    var convs = parse(data['llama-frontend-conversations-v1']);
+    var folders = parse(data['llama-frontend-folders-v1']);
+    var trash = parse(data['llama-frontend-trash-v1']);
+    var experts = parse(data['llama-frontend-experts-v1']);
+    var logs = parse(data['llama-frontend-tool-logs-v1']);
+    var msgCount = 0;
+    if (Array.isArray(convs)) {
+      convs.forEach(function (c) { if (c && Array.isArray(c.messages)) msgCount += c.messages.length; });
+    }
+    return {
+      keyCount: keys.length,
+      keys: keys,
+      convs: Array.isArray(convs) ? convs.length : 0,
+      msgs: msgCount,
+      folders: Array.isArray(folders) ? folders.length : 0,
+      trash: Array.isArray(trash) ? trash.length : 0,
+      experts: Array.isArray(experts) ? experts.length : 0,
+      logConvs: logs && typeof logs === 'object' && !Array.isArray(logs) ? Object.keys(logs).length : 0
+    };
+  }
+
+  function render() {
+    var summaryEl = $('summary');
+    var bundle = buildBundle();
+    var s = summarize(bundle.data);
+    var json = JSON.stringify(bundle, null, 2);
+
+    if (location.protocol !== 'file:') {
+      var b = $('protocol-banner');
+      b.textContent = '提示：当前页面不是通过 file:// 打开的（地址是 ' + location.protocol + '）。这里读到的是 http 源的存储，通常没有旧数据。请直接双击项目目录里的 legacy-export.html 打开本页。';
+      b.classList.remove('hidden');
+    }
+
+    if (!s) {
+      summaryEl.className = 'summary bad';
+      summaryEl.innerHTML = '<b>未找到 llama-frontend-* 旧数据。</b><br>'
+        + '请确认：① 本页是用<b>之前打开旧版页面的同一个浏览器</b>（同一配置文件）双击打开的；'
+        + '② 旧对话不是存在别的浏览器 / 无痕窗口 / 另一个 Edge 配置文件里。';
+      $('json-out').value = '';
+      $('download-btn').disabled = true;
+      $('copy-btn').disabled = true;
+      return;
+    }
+
+    summaryEl.className = 'summary ok';
+    summaryEl.innerHTML = '已找到 <b>' + s.keyCount + '</b> 个键，其中：对话 <b>' + s.convs + '</b> 个（消息 <b>' + s.msgs
+      + '</b> 条）· 文件夹 <b>' + s.folders + '</b> 个 · 回收站 <b>' + s.trash + '</b> 个 · 专家 <b>' + s.experts
+      + '</b> 个 · 工具日志 <b>' + s.logConvs + '</b> 个会话'
+      + '<div class="keys">' + s.keys.map(function (k) { return k.replace(PREFIX, ''); }).join(' · ') + '</div>';
+    $('json-out').value = json;
+    $('download-btn').disabled = false;
+    $('copy-btn').disabled = false;
+  }
+
+  function stamp() {
+    var d = new Date();
+    var p = function (n) { return String(n).padStart(2, '0'); };
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+
+  $('download-btn').addEventListener('click', function () {
+    var json = $('json-out').value;
+    if (!json) return;
+    var blob = new Blob([json], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'llama-legacy-backup-' + stamp() + '.json';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 1000);
+    $('toast').textContent = '已触发下载：' + a.download + '（若没看到文件，请检查浏览器下载栏，或改用「复制 JSON」）';
+  });
+
+  $('copy-btn').addEventListener('click', function () {
+    var json = $('json-out').value;
+    if (!json) return;
+    var ok = function () { $('toast').textContent = '已复制到剪贴板，可粘贴到导入页的文本框里。'; };
+    var fail = function () {
+      var ta = $('json-out');
+      ta.focus(); ta.select();
+      try { document.execCommand('copy'); ok(); } catch (e) { $('toast').textContent = '复制失败，请手动全选文本框内容复制。'; }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(json).then(ok, fail);
+    else fail();
+  });
+
+  window.__legacyExport = { collect: collect, buildBundle: buildBundle, summarize: summarize };
+  render();
+})();
+</script>
+</body>
+</html>

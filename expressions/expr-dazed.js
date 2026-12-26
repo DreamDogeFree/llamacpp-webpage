@@ -8,33 +8,33 @@
     'use strict';
     if (!window.BuddyExpressions) return;
 
-    const N = 32;
+    const N = 64; // 分辨率细一倍（原 32）：坐标按 2× 重绘
     function build() {
         const g = Array.from({ length: N }, () => Array(N).fill('.'));
         const cx = (N - 1) / 2, cy = (N - 1) / 2;
         const put = (x, y, ch) => { if (x >= 0 && x < N && y >= 0 && y < N) g[y][x] = ch; };
 
-        const faceR = 14.2;
+        const faceR = 28.4;
         for (let y = 0; y < N; y++) {
             for (let x = 0; x < N; x++) {
                 const dx = x - cx, dy = y - cy;
                 if (dx * dx + dy * dy <= faceR * faceR) {
-                    g[y][x] = (dx < -6 && dy < -6 && dx * dx + dy * dy > faceR * faceR - 26) ? 'S' : 'Y';
+                    g[y][x] = (dx < -12 && dy < -12 && dx * dx + dy * dy > faceR * faceR - 104) ? 'S' : 'Y';
                 }
             }
         }
         // 两只一模一样的空心圆眼（o o，呆若木鸡）
-        for (const ex of [10.5, 21.5]) {
-            for (let y = 9; y <= 14; y++) {
-                for (let x = Math.round(ex) - 2; x <= Math.round(ex) + 2; x++) {
-                    const dx = (x - ex) / 2.2, dy = (y - 12) / 3.1;
+        for (const ex of [21, 43]) {
+            for (let y = 18; y <= 29; y++) {
+                for (let x = Math.round(ex) - 4; x <= Math.round(ex) + 4; x++) {
+                    const dx = (x - ex) / 4.4, dy = (y - 24) / 6.2;
                     const d = dx * dx + dy * dy;
                     if (d <= 1 && d >= 0.35) put(x, y, 'K');   // 只画圆环，中心留空
                 }
             }
         }
         // 面无表情：一条水平直线嘴
-        for (let x = 12; x <= 19; x++) put(x, 22, 'K');
+        for (let x = 24; x <= 39; x++) { put(x, 44, 'K'); put(x, 45, 'K'); }
         return g.map(row => row.join(''));
     }
 

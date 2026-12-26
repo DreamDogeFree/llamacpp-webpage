@@ -1,0 +1,17 @@
+{
+  "name": "llama-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Gemini 风格 AI 对话前端：原生 ES Module，无构建步骤；mock-server.js 为本地网关与静态托管。",
+  "scripts": {
+    "start": "node mock-server.js",
+    "start:mock": "node scripts/start-mock.mjs",
+    "lint": "eslint src mock-server.js scripts",
+    "check": "node scripts/check.mjs",
+    "test:smoke": "node scripts/smoke.mjs",
+    "test": "node scripts/check.mjs && node scripts/smoke.mjs"
+  },
+  "devDependencies": {
+    "eslint": "^9.39.4"
+  }
+}

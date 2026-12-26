@@ -44,6 +44,7 @@ html[data-theme="day"] {
   --muted-2: #6B7689;
   --muted-3: #7E889B;
   --muted-4: #98A2B3;
+  --tool-hint-color: #64748B;
 
   --accent-1: #4C63E8;
   --accent-2: #3F51D6;
@@ -68,8 +69,8 @@ html[data-theme="day"] {
   --diff-del-bg: rgba(220, 38, 38, .12);
   --diff-del-bar: rgba(220, 38, 38, .55);
 
-  /* 右侧边栏机械标签：日间模式下激活项保持最亮前景，未激活键帽压暗下沉 */
-  --side-panel-bg: linear-gradient(180deg, #FFFFFF, #F7F9FD);
+  /* 右侧边栏机械标签：日间模式下激活项保持明亮半透明前景，与面板无缝一体 */
+  --side-panel-bg: rgba(255, 255, 255, .72);
   --side-panel-line: rgba(15, 23, 42, .10);
   --mech-track-bg: rgba(15, 23, 42, .09);
   --mech-track-shadow: rgba(15, 23, 42, .16);
