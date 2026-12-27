@@ -1,0 +1,1046 @@
+import { API_BASE } from '../core/config.js';
+import { $, els } from '../core/dom.js';
+import { state } from '../core/store.js';
+
+/* ===== 右侧边栏：性能监控（复用 data_collected_project 的采集接口） ===== */
+
+export const PERF_API_BASE = (() => {
+    const explicit = new URLSearchParams(location.search).get('perfApi') || window.LLAMA_PERF_API;
+    if (explicit) return String(explicit).replace(/\/?$/, '/');
+    // 采集器已合并进 8091 网关（同源），不再依赖独立的 8765 进程。
+    // 默认走网关的 /api/perf/metrics；如需接外部采集器，用 ?perfApi= 覆盖。
+    return (API_BASE ? API_BASE : '') + '/api/perf/metrics';
+})();
+export const PERF_POLL_MS = 500;
+// llama.cpp /slots 代理（同源，走 8091 网关）；与 8765 采集器并列，互不依赖。
+export const PERF_SLOTS_API = API_BASE ? API_BASE + '/api/perf/slots' : '/api/perf/slots';
+export const PERF_CONTEXT_API = API_BASE ? API_BASE + '/api/perf/context' : '/api/perf/context';
+// 上下文用量八类（高饱和高对比色板；相邻冷暖交替拉开色相，顺序即环图分段顺序）
+export const PERF_CONTEXT_PARTS = [
+    { key: 'skill',     name: '技能（工具定义）', color: '#4f7cff' },
+    { key: 'expert',    name: '专家',             color: '#b45bff' },
+    { key: 'system',    name: '系统提示词',       color: '#0ee08a' },
+    { key: 'user',      name: '用户输入',         color: '#f5d90a' },
+    { key: 'assistant', name: '模型正文',         color: '#ff6a00' },
+    { key: 'reasoning', name: '模型思考',         color: '#00d4ff' },
+    { key: 'toolLog',   name: '工具日志过程',     color: '#ff2a6d' },
+    { key: 'template',  name: '模板开销',         color: '#64748b' }
+];
+
+// 8 个图例条目常驻显示：无快照数据或旧版快照缺某字段时，该项显示「—」而非清空图例或误显 0%。
+function contextPartPct(ctx, key) {
+    if (!ctx || !ctx.pct || !Object.prototype.hasOwnProperty.call(ctx.pct, key)) return null;
+    const n = Number(ctx.pct[key]);
+    return Number.isFinite(n) ? Math.max(0, n) : null;
+}
+export const PERF_METRIC_DEFS = {
+    busy:      { label: '繁忙槽位',   unit: '个',     digits: 0, pair: 'slots' },
+    slots:     { label: '槽位总数',   unit: '个',     digits: 0 },
+    tps:       { label: '生成速度',   unit: 'tok/s',  digits: 1 },
+    gen_total: { label: '本轮生成量', unit: 'tok',    digits: 0 },
+    gpu_used:  { label: '显存占用',   unit: 'GiB',    scale: 1 / 1024, digits: 2, pair: 'gpu_total' },
+    gpu_total: { label: '显存总量',   unit: 'GiB',    scale: 1 / 1024, digits: 2 },
+};
+export const PERF_COLORS = [
+    '#4f7cff', '#f5d90a', '#0ee08a', '#ff2a6d',
+    '#b45bff', '#ff6a00', '#00d4ff', '#ec4899',
+    '#6366f1', '#84cc16', '#e879f9', '#22d3ee',
+];
+export const PERF_MIN_CAP = 64;
+export const PERF_UP_AT = 0.9;
+export const PERF_DOWN_AT = 0.25;
+
+export const perfState = {
+    running: false,
+    timer: null,
+    runId: 0,
+    signature: '',
+    order: [],
+    cards: {},
+    cap: {},
+    colorMap: {},
+    latest: null,
+    // 预填充耗时（事件驱动，来自聊天响应 timings.prompt_ms，非轮询）
+    prefillMs: null,
+    prefillAt: 0,
+    // 本轮总计耗时（timings.prompt_ms + timings.predicted_ms，纯推理耗时）
+    turnTotalMs: null,
+    turnPrefillMs: null,
+    turnDecodeMs: null,
+    turnTimeAt: 0,
+    // /slots 轮询数据（预填充进度 + KV 占比）
+    slots: null,
+    slotsOk: false,
+    slotsStale: false, // 本轮请求失败、仍显示上次成功快照
+    // 上下文用量构成（最近一次请求的 7 类精确占比）
+    context: null,
+    // 上下文窗口占用率（来自 /slots 的 n_prompt_tokens / n_ctx）
+    windowRatio: null,
+    // 任务管理器风格生成速度曲线
+    tmWindowSec: (() => {
+        const saved = Number(localStorage.getItem('llama-frontend-perf-tm-window'));
+        return [30, 60, 120].includes(saved) ? saved : 60;
+    })(),
+    tmScaleMax: 40,
+    lastDecodeTps: null,
+};
+
+// 从聊天响应末帧的 timings 捕获预填充耗时，写入状态并即时刷新对应卡片。
+export function perfCaptureTimings(timings) {
+    if (!timings || typeof timings !== 'object') return;
+    const ms = Number(timings.prompt_ms);
+    const decodeMs = Number(timings.predicted_ms);
+    let changed = false;
+    if (Number.isFinite(ms)) {
+        perfState.prefillMs = ms;
+        perfState.prefillAt = Date.now();
+        changed = true;
+    }
+    if (Number.isFinite(ms) || Number.isFinite(decodeMs)) {
+        const p = Number.isFinite(ms) ? ms : 0;
+        const d = Number.isFinite(decodeMs) ? decodeMs : 0;
+        perfState.turnTotalMs = p + d;
+        perfState.turnPrefillMs = Number.isFinite(ms) ? ms : null;
+        perfState.turnDecodeMs = Number.isFinite(decodeMs) ? decodeMs : null;
+        perfState.turnTimeAt = Date.now();
+        changed = true;
+    }
+    // 上轮纯解码平均速度：优先 timings.predicted_per_second（llama.cpp 原生），否则用 predicted_n / predicted_ms 折算
+    const perSec = Number(timings.predicted_per_second);
+    const predN = Number(timings.predicted_n);
+    if (Number.isFinite(perSec) && perSec >= 0) {
+        perfState.lastDecodeTps = perSec;
+        renderTmLastSpeed();
+    } else if (Number.isFinite(predN) && Number.isFinite(decodeMs) && decodeMs > 0) {
+        perfState.lastDecodeTps = predN / (decodeMs / 1000);
+        renderTmLastSpeed();
+    }
+    if (changed) renderPerfExtras();
+}
+
+// 本轮总计耗时卡片（固定卡片，渲染时放到「繁忙槽位」正下方）
+let turnTimeCard = null;
+function getTurnTimeCard() {
+    if (turnTimeCard) return turnTimeCard;
+    const el = document.createElement('div');
+    el.className = 'perf-card perf-extra-card';
+    el.id = 'perf-turn-time-card';
+    el.style.setProperty('--c', '#00d4ff');
+
+    const head = document.createElement('div');
+    head.className = 'perf-card-head';
+    const dot = document.createElement('span');
+    dot.className = 'perf-dot';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'perf-name';
+    nameEl.textContent = '本轮总计耗时';
+    const keyEl = document.createElement('span');
+    keyEl.className = 'perf-key';
+    keyEl.textContent = 'total_ms';
+    head.append(dot, nameEl, keyEl);
+
+    const valueRow = document.createElement('div');
+    valueRow.className = 'perf-value-row';
+    const value = document.createElement('span');
+    value.className = 'perf-value';
+    value.id = 'perf-turn-time-value';
+    value.textContent = '—';
+    const unit = document.createElement('span');
+    unit.className = 'perf-unit';
+    unit.textContent = 'ms';
+    valueRow.append(value, unit);
+
+    const sub = document.createElement('div');
+    sub.className = 'perf-sub';
+    sub.id = 'perf-turn-time-sub';
+    sub.textContent = '等待一次生成完成…';
+
+    el.append(head, valueRow, sub);
+    turnTimeCard = { el, value, unit, sub };
+    return turnTimeCard;
+}
+
+function ensureTurnTimeCardPlacement() {
+    if (!els.perfGrid) return;
+    const card = getTurnTimeCard().el;
+    const busyCard = perfState.cards && perfState.cards.busy ? perfState.cards.busy.el : null;
+    if (busyCard) {
+        if (card.previousElementSibling !== busyCard || card.parentNode !== busyCard.parentNode) busyCard.after(card);
+    } else if (card.parentNode !== els.perfGrid) {
+        els.perfGrid.prepend(card);
+    }
+}
+
+function fmtDur(ms) {
+    if (!Number.isFinite(ms)) return '—';
+    return ms >= 1000 ? (ms / 1000).toFixed(2) + 's' : Math.round(ms) + 'ms';
+}
+
+function renderTurnTimeCard() {
+    const card = turnTimeCard || (els.perfGrid ? getTurnTimeCard() : null);
+    if (!card) return;
+    const total = perfState.turnTotalMs;
+    if (Number.isFinite(total)) {
+        card.value.textContent = total >= 1000 ? (total / 1000).toFixed(2) : Math.round(total).toFixed(0);
+        card.unit.textContent = total >= 1000 ? 's' : 'ms';
+        const age = perfState.turnTimeAt ? Math.round((Date.now() - perfState.turnTimeAt) / 1000) : 0;
+        const ageText = age < 1 ? '刚刚' : age + 's 前';
+        const parts = [];
+        if (Number.isFinite(perfState.turnPrefillMs) || Number.isFinite(perfState.turnDecodeMs)) {
+            parts.push('预填充 ' + fmtDur(perfState.turnPrefillMs) + ' + 解码 ' + fmtDur(perfState.turnDecodeMs));
+        }
+        parts.push(ageText);
+        card.sub.textContent = parts.join(' · ');
+    } else {
+        card.value.textContent = '—';
+        card.unit.textContent = 'ms';
+        card.sub.textContent = '等待一次生成完成…';
+    }
+}
+
+export function perfFmt(value, digits) {
+    if (value == null || Number.isNaN(value)) return '—';
+    return Number(value).toFixed(digits);
+}
+
+export function perfPairKeyOf(name) {
+    const def = PERF_METRIC_DEFS[name] || {};
+    if (def.pair) return def.pair;
+    if (name.endsWith('_used')) return name.replace('_used', '_total');
+    return null;
+}
+
+export function perfResolveMax(name) {
+    const def = PERF_METRIC_DEFS[name] || {};
+    if (def.max) return def.max;
+    const pk = perfPairKeyOf(name);
+    const value = pk && perfState.latest ? perfState.latest[pk] : null;
+    return (typeof value === 'number' && value > 0) ? value : null;
+}
+
+export function perfAdjustCap(name, value) {
+    if (!(value > 0)) return;
+    if (!(name in perfState.cap)) {
+        perfState.cap[name] = Math.max(PERF_MIN_CAP, Math.ceil(value * 1.5));
+        return;
+    }
+    if (value > perfState.cap[name] * PERF_UP_AT) {
+        while (value > perfState.cap[name] * PERF_UP_AT) perfState.cap[name] *= 2;
+    } else if (perfState.cap[name] > PERF_MIN_CAP && value < perfState.cap[name] * PERF_DOWN_AT) {
+        perfState.cap[name] = Math.max(PERF_MIN_CAP, perfState.cap[name] / 2);
+    }
+}
+
+export function buildPerfCard(name) {
+    const def = PERF_METRIC_DEFS[name] || {};
+    const el = document.createElement('div');
+    el.className = 'perf-card';
+    el.style.setProperty('--c', perfState.colorMap[name] || PERF_COLORS[0]);
+
+    const head = document.createElement('div');
+    head.className = 'perf-card-head';
+    const dot = document.createElement('span');
+    dot.className = 'perf-dot';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'perf-name';
+    nameEl.textContent = def.label || name;
+    const keyEl = document.createElement('span');
+    keyEl.className = 'perf-key';
+    keyEl.textContent = name;
+    head.appendChild(dot);
+    head.appendChild(nameEl);
+    head.appendChild(keyEl);
+
+    const valueRow = document.createElement('div');
+    valueRow.className = 'perf-value-row';
+    const value = document.createElement('span');
+    value.className = 'perf-value';
+    value.textContent = '—';
+    const unit = document.createElement('span');
+    unit.className = 'perf-unit';
+    unit.textContent = def.unit || '';
+    const pct = document.createElement('span');
+    pct.className = 'perf-pct';
+    pct.textContent = '—';
+    valueRow.appendChild(value);
+    valueRow.appendChild(unit);
+    valueRow.appendChild(pct);
+
+    const bar = document.createElement('div');
+    bar.className = 'perf-bar';
+    const fill = document.createElement('div');
+    fill.className = 'perf-bar-fill';
+    bar.appendChild(fill);
+
+    const sub = document.createElement('div');
+    sub.className = 'perf-sub';
+    sub.textContent = '等待数据…';
+
+    el.appendChild(head);
+    el.appendChild(valueRow);
+    el.appendChild(bar);
+    el.appendChild(sub);
+
+    return { el, value, pct, fill, sub };
+}
+
+export function setPerfStatus(kind, text) {
+    if (els.perfStatus) {
+        els.perfStatus.classList.toggle('ok', kind === 'ok');
+        els.perfStatus.classList.toggle('bad', kind === 'bad');
+    }
+    if (els.perfStatusText) els.perfStatusText.textContent = text;
+}
+
+export function renderPerfOffline() {
+    setPerfStatus('bad', '未连接到采集器 (' + PERF_API_BASE.replace(/\/$/, '') + ')');
+}
+
+export function renderPerfIdle(text) {
+    setPerfStatus('', text);
+}
+
+/* ===== 生成速度：Windows 任务管理器风格实时曲线 =====
+ * 数据来源与「生成速度」卡片一致（/api/perf/metrics 的 tps 序列），额外在客户端保留最近 300s 点，
+ * 使 2 分钟窗口也能完整回看；X 轴按真实时间戳映射并每 250ms 重绘，曲线平滑从右向左滚动。
+ */
+const TM_COLOR_RGB = '76, 194, 255';
+// 速度色带（按曲线在纵轴上的相对高度 0~1 取色）：深蓝 → 浅蓝 → 蓝绿 → 绿 → 黄绿 → 黄 → 橙
+const TM_STOPS = [
+    { r: 0.00, hex: '#1d4ed8', rgb: [29, 78, 216] },   // 深蓝
+    { r: 0.15, hex: '#38bdf8', rgb: [56, 189, 248] },  // 浅蓝
+    { r: 0.32, hex: '#14b8a6', rgb: [20, 184, 166] },  // 蓝绿
+    { r: 0.48, hex: '#22c55e', rgb: [34, 197, 94] },   // 绿
+    { r: 0.62, hex: '#a3e635', rgb: [163, 230, 53] },  // 黄绿
+    { r: 0.76, hex: '#facc15', rgb: [250, 204, 21] },  // 黄
+    { r: 0.88, hex: '#f97316', rgb: [249, 115, 22] },  // 橙
+    { r: 1.00, hex: '#ea580c', rgb: [234, 88, 12] }    // 深橙（顶部封顶色）
+];
+const TM_KEEP_SEC = 300;
+
+// 按相对高度插值出该点的颜色（用于右端亮点、孤立点与悬停高亮点）
+function tmColorAtRatio(ratio) {
+    const r = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+    for (let i = 1; i < TM_STOPS.length; i++) {
+        const a = TM_STOPS[i - 1];
+        const b = TM_STOPS[i];
+        if (r <= b.r) {
+            const k = (r - a.r) / (b.r - a.r || 1);
+            const ch = a.rgb.map((v, idx) => Math.round(v + (b.rgb[idx] - v) * k));
+            return `rgb(${ch[0]}, ${ch[1]}, ${ch[2]})`;
+        }
+    }
+    const last = TM_STOPS[TM_STOPS.length - 1].rgb;
+    return `rgb(${last[0]}, ${last[1]}, ${last[2]})`;
+}
+
+function tmLineGradient(ctx, top, bottom) {
+    const grad = ctx.createLinearGradient(0, bottom, 0, top);
+    for (const s of TM_STOPS) grad.addColorStop(s.r, s.hex);
+    return grad;
+}
+
+function tmAreaGradient(ctx, top, bottom) {
+    const grad = ctx.createLinearGradient(0, bottom, 0, top);
+    for (const s of TM_STOPS) {
+        const alpha = (0.05 + s.r * 0.22).toFixed(3);
+        grad.addColorStop(s.r, `rgba(${s.rgb[0]}, ${s.rgb[1]}, ${s.rgb[2]}, ${alpha})`);
+    }
+    return grad;
+}
+const tmPoints = new Map(); // key: Math.round(t * 1000) -> { t, v }
+let tmTimer = null;
+let tmHoverT = null;
+let tmLastLayout = null;    // { left, right, top, bottom, width, tStart, win, yMax } 供悬停命中换算
+
+function renderTmLastSpeed() {
+    const el = $('perf-tm-last');
+    if (el) el.textContent = Number.isFinite(perfState.lastDecodeTps) ? perfState.lastDecodeTps.toFixed(1) : '—';
+}
+
+// 清空曲线客户端采样缓存（例如需要重置曲线或测试确定性场景时）
+export function resetPerfTmSamples() {
+    tmPoints.clear();
+    tmHoverT = null;
+    drawPerfTmChart();
+}
+
+function tmNiceCeil(value) {
+    if (!(value > 0)) return 20;
+    const pow = Math.pow(10, Math.floor(Math.log10(value)));
+    const n = value / pow;
+    const steps = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+    const mult = steps.find(s => n <= s + 1e-9) || 10;
+    return mult * pow;
+}
+
+function tmCssVar(name, fallback) {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+}
+
+function recordPerfTmPoints(data) {
+    if (!Array.isArray(data)) return;
+    for (const p of data) {
+        if (!p || typeof p.t !== 'number' || typeof p.tps !== 'number') continue;
+        const v = Number.isFinite(p.tps) ? Math.max(0, p.tps) : 0;
+        tmPoints.set(Math.round(p.t * 1000), { t: p.t, v });
+    }
+    const cutoff = Date.now() / 1000 - TM_KEEP_SEC;
+    for (const [key, p] of tmPoints) {
+        if (p.t < cutoff) tmPoints.delete(key);
+    }
+}
+
+function tmWindowStats(nowSec) {
+    const win = perfState.tmWindowSec;
+    const pts = [];
+    for (const p of tmPoints.values()) {
+        if (p.t >= nowSec - win && p.t <= nowSec + 1) pts.push(p);
+    }
+    if (!pts.length) return { cur: null, avg: null, peak: null };
+    pts.sort((a, b) => a.t - b.t);
+    let sum = 0;
+    let peak = 0;
+    for (const p of pts) { sum += p.v; if (p.v > peak) peak = p.v; }
+    return { cur: pts[pts.length - 1].v, avg: sum / pts.length, peak };
+}
+
+export function drawPerfTmChart() {
+    const canvas = $('perf-tm-canvas');
+    const wrap = $('perf-tm-chart-wrap');
+    if (!canvas || !wrap || !wrap.clientWidth) return;
+
+    const cssW = wrap.clientWidth;
+    const cssH = wrap.clientHeight || 152;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const pxW = Math.round(cssW * dpr);
+    const pxH = Math.round(cssH * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+        canvas.width = pxW;
+        canvas.height = pxH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const left = 38;
+    const right = cssW - 8;
+    const top = 12;
+    const bottom = cssH - 22;
+    const plotW = Math.max(10, right - left);
+    const plotH = Math.max(10, bottom - top);
+
+    const nowSec = Date.now() / 1000;
+    const win = perfState.tmWindowSec;
+    const tStart = nowSec - win;
+
+    const pts = Array.from(tmPoints.values())
+        .filter(p => p.t >= tStart - 1.5 && p.t <= nowSec + 2)
+        .sort((a, b) => a.t - b.t);
+
+    const stats = tmWindowStats(nowSec);
+    const curEl = $('perf-tm-cur');
+    const avgEl = $('perf-tm-avg');
+    const peakEl = $('perf-tm-peak');
+    if (curEl) curEl.textContent = stats.cur != null ? stats.cur.toFixed(1) : '—';
+    if (avgEl) avgEl.textContent = stats.avg != null ? stats.avg.toFixed(1) : '—';
+    if (peakEl) peakEl.textContent = stats.peak != null ? stats.peak.toFixed(1) : '—';
+    renderTmLastSpeed();
+
+    // 自动纵轴上限：峰值留 10% 余量取整，上限只升快降慢（滞回），避免数字跳动导致曲线上下抖
+    const needMax = tmNiceCeil(Math.max(20, (stats.peak || 0) * 1.1));
+    if (needMax > perfState.tmScaleMax || needMax < perfState.tmScaleMax * 0.5) {
+        perfState.tmScaleMax = needMax;
+    }
+    const yMax = perfState.tmScaleMax;
+
+    // 网格与刻度（任务管理器：5 条水平线 + 6 列垂直分隔）
+    const gridColor = tmCssVar('--w-12', tmCssVar('--w-09', 'rgba(128,128,128,.22)'));
+    const textColor = tmCssVar('--muted-3', '#8b93a5');
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = gridColor;
+    ctx.font = '9.5px ui-monospace, SFMono-Regular, Consolas, monospace';
+
+    for (let i = 0; i <= 4; i++) {
+        const y = Math.round(top + (plotH * i) / 4) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(left, y);
+        ctx.lineTo(right, y);
+        ctx.stroke();
+
+        // 与任务管理器一致：数值标签放在对应网格线正上方，不压线也不出界
+        const val = yMax * (1 - i / 4);
+        ctx.fillStyle = textColor;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(Number.isInteger(val) ? String(val) : val.toFixed(1), left - 5, y - 2);
+    }
+
+    ctx.textBaseline = 'top';
+    const xLabels = win === 30
+        ? ['-30s', '-25s', '-20s', '-15s', '-10s', '-5s', '现在']
+        : (win === 60 ? ['-60s', '-50s', '-40s', '-30s', '-20s', '-10s', '现在'] : ['-2分', '-100s', '-80s', '-60s', '-40s', '-20s', '现在']);
+    const labelStride = plotW < 240 ? 2 : 1;
+    for (let i = 0; i <= 6; i++) {
+        const x = Math.round(left + (plotW * i) / 6) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, top);
+        ctx.lineTo(x, bottom);
+        ctx.stroke();
+        if (i !== 0 && i !== 6 && i % labelStride !== 0) continue;
+        ctx.fillStyle = textColor;
+        if (i === 0) {
+            ctx.textAlign = 'left';
+            ctx.fillText(xLabels[i], left, bottom + 5);
+        } else if (i === 6) {
+            ctx.textAlign = 'right';
+            ctx.fillText(xLabels[i], right, bottom + 5);
+        } else {
+            ctx.textAlign = 'center';
+            ctx.fillText(xLabels[i], x, bottom + 5);
+        }
+    }
+
+    if (!pts.length) {
+        ctx.fillStyle = textColor;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '11px sans-serif';
+        ctx.fillText('正在采集生成速度…', left + plotW / 2, top + plotH / 2);
+        tmLastLayout = { left, right, top, bottom, plotW, plotH, tStart, win, yMax, pts: [] };
+        return;
+    }
+
+    const toX = t => Math.min(right, Math.max(left, left + ((t - tStart) / win) * plotW));
+    const toY = v => bottom - (Math.min(yMax, Math.max(0, v)) / yMax) * plotH;
+
+    // 只在有生成速度（v > 0）时画线：空闲的 0 值段不画贴底蓝线，也不在最右端画亮点；
+    // 同时跨 >5s 的断档分段，避免切走标签后的空窗连成斜线。历史非零波形在窗口内保留供回看。
+    const segments = [];
+    let seg = [];
+    for (const p of pts) {
+        if (p.v <= 0) {
+            if (seg.length) { segments.push(seg); seg = []; }
+            continue;
+        }
+        if (seg.length && p.t - seg[seg.length - 1].t > 5) { segments.push(seg); seg = []; }
+        seg.push(p);
+    }
+    if (seg.length) segments.push(seg);
+
+    const fillGrad = tmAreaGradient(ctx, top, bottom);
+    for (const s of segments) {
+        if (s.length < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(toX(s[0].t), bottom);
+        for (const p of s) ctx.lineTo(toX(p.t), toY(p.v));
+        ctx.lineTo(toX(s[s.length - 1].t), bottom);
+        ctx.closePath();
+        ctx.fillStyle = fillGrad;
+        ctx.fill();
+    }
+
+    ctx.strokeStyle = tmLineGradient(ctx, top, bottom);
+    ctx.lineWidth = 2.2;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.35)';
+    ctx.shadowBlur = 5;
+    ctx.beginPath();
+    for (const s of segments) {
+        s.forEach((p, idx) => {
+            const x = toX(p.t);
+            const y = toY(p.v);
+            if (idx === 0) {
+                ctx.moveTo(x, y);
+                // 孤立单点段也画一个微点，避免极短突发完全看不见
+                if (s.length === 1) ctx.lineTo(x + 0.01, y);
+            } else {
+                ctx.lineTo(x, y);
+            }
+        });
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // 右端最新亮点：仅当前仍在非零生成时显示，颜色与当前速度高度一致
+    const last = pts[pts.length - 1];
+    if (last.t >= tStart && last.v > 0) {
+        const dotColor = tmColorAtRatio(last.v / yMax);
+        ctx.beginPath();
+        ctx.arc(toX(last.t), toY(last.v), 3, 0, Math.PI * 2);
+        ctx.fillStyle = dotColor;
+        ctx.shadowColor = dotColor;
+        ctx.shadowBlur = 8;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+    }
+
+    // 悬停十字准星
+    tmLastLayout = { left, right, top, bottom, plotW, plotH, tStart, win, yMax, pts };
+    const tip = $('perf-tm-tooltip');
+    if (tmHoverT != null && tmHoverT >= tStart && tmHoverT <= nowSec) {
+        let nearest = pts[0];
+        let best = Math.abs(pts[0].t - tmHoverT);
+        for (const p of pts) {
+            const d = Math.abs(p.t - tmHoverT);
+            if (d < best) { best = d; nearest = p; }
+        }
+        const hx = toX(nearest.t);
+        const hy = toY(nearest.v);
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = `rgba(${TM_COLOR_RGB}, 0.6)`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(hx) + 0.5, top);
+        ctx.lineTo(Math.round(hx) + 0.5, bottom);
+        ctx.stroke();
+        ctx.restore();
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = tmColorAtRatio(nearest.v / yMax);
+        ctx.fill();
+        if (tip) {
+            const ago = Math.max(0, nowSec - nearest.t);
+            tip.textContent = (ago < 0.6 ? '刚刚' : '-' + ago.toFixed(1) + 's') + ' · ' + nearest.v.toFixed(1) + ' tok/s';
+            tip.classList.remove('hidden');
+            const wrapW = wrap.clientWidth;
+            const tipLeft = hx + 12 + 150 > wrapW ? hx - 158 : hx + 12;
+            tip.style.left = Math.max(4, tipLeft) + 'px';
+        }
+    } else if (tip) {
+        tip.classList.add('hidden');
+    }
+}
+
+function initPerfTaskManagerCard() {
+    const wrap = $('perf-tm-chart-wrap');
+    const canvas = $('perf-tm-canvas');
+    const btns = Array.from(document.querySelectorAll('.perf-tm-range-btn'));
+
+    const syncBtns = () => {
+        for (const b of btns) b.classList.toggle('active', Number(b.dataset.tmWindow) === perfState.tmWindowSec);
+    };
+    syncBtns();
+    for (const b of btns) {
+        b.addEventListener('click', () => {
+            const w = Number(b.dataset.tmWindow);
+            if (![30, 60, 120].includes(w)) return;
+            perfState.tmWindowSec = w;
+            try { localStorage.setItem('llama-frontend-perf-tm-window', String(w)); } catch { }
+            syncBtns();
+            drawPerfTmChart();
+        });
+    }
+
+    if (wrap && canvas) {
+        canvas.addEventListener('mousemove', e => {
+            if (!tmLastLayout) return;
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            if (x < tmLastLayout.left || x > tmLastLayout.right) { tmHoverT = null; drawPerfTmChart(); return; }
+            tmHoverT = tmLastLayout.tStart + ((x - tmLastLayout.left) / tmLastLayout.plotW) * tmLastLayout.win;
+            drawPerfTmChart();
+        });
+        canvas.addEventListener('mouseleave', () => {
+            tmHoverT = null;
+            drawPerfTmChart();
+        });
+        if (typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(() => drawPerfTmChart());
+            ro.observe(wrap);
+        }
+    }
+    document.addEventListener('llama-theme-change', () => drawPerfTmChart());
+    renderTmLastSpeed();
+    drawPerfTmChart();
+}
+
+export function renderPerfData(data) {
+    const latest = Array.isArray(data) && data.length ? data[data.length - 1] : null;
+    if (!latest || typeof latest !== 'object') {
+        renderPerfIdle('等待采集数据…');
+        drawPerfTmChart();
+        return;
+    }
+    recordPerfTmPoints(data);
+    drawPerfTmChart();
+
+    perfState.latest = latest;
+    setPerfStatus('ok', '采集中');
+    if (els.perfMeta) {
+        const parts = ['数据点 ' + data.length];
+        if (data.length > 1) {
+            const dt = latest.t - data[data.length - 2].t;
+            if (dt > 0) parts.push('间隔 ' + dt.toFixed(2) + 's');
+        }
+        if (typeof latest.t === 'number') {
+            parts.push('更新于 ' + new Date(latest.t * 1000).toLocaleTimeString('zh-CN'));
+        }
+        els.perfMeta.textContent = parts.join(' · ');
+    }
+
+    const names = [];
+    const errors = [];
+    for (const key of Object.keys(latest)) {
+        if (key === 't') continue;
+        if (typeof latest[key] === 'number') names.push(key);
+        else if (latest[key] != null) errors.push([key, latest[key]]);
+    }
+
+    const consumed = new Set();
+    for (const name of names) {
+        const pk = perfPairKeyOf(name);
+        if (pk && names.includes(pk)) consumed.add(pk);
+    }
+    const visible = names.filter(name => !consumed.has(name));
+
+    const sig = visible.join('|');
+    if (sig !== perfState.signature) {
+        perfState.signature = sig;
+        perfState.order = visible;
+        perfState.cards = {};
+        if (els.perfGrid) els.perfGrid.innerHTML = '';
+        visible.forEach((name, index) => {
+            if (!perfState.colorMap[name]) {
+                perfState.colorMap[name] = PERF_COLORS[index % PERF_COLORS.length];
+            }
+            const card = buildPerfCard(name);
+            perfState.cards[name] = card;
+            if (els.perfGrid) els.perfGrid.appendChild(card.el);
+        });
+    }
+    ensureTurnTimeCardPlacement();
+    renderTurnTimeCard();
+
+    for (const name of visible) {
+        const card = perfState.cards[name];
+        if (!card) continue;
+        const def = PERF_METRIC_DEFS[name] || {};
+        const raw = latest[name];
+        if (typeof raw !== 'number' || Number.isNaN(raw)) {
+            card.el.classList.add('is-error');
+            card.value.textContent = '—';
+            card.pct.textContent = '—';
+            card.fill.style.width = '0%';
+            card.sub.textContent = '采集失败';
+            continue;
+        }
+        card.el.classList.remove('is-error');
+
+        const scale = def.scale || 1;
+        const digits = def.digits != null
+            ? def.digits
+            : (scale !== 1 ? 2 : (Math.abs(raw) >= 100 ? 0 : 1));
+        card.value.textContent = perfFmt(raw * scale, digits);
+
+        let max = perfResolveMax(name);
+        if (max == null) {
+            perfAdjustCap(name, raw);
+            max = perfState.cap[name] || PERF_MIN_CAP;
+        }
+        const ratio = max > 0 ? Math.min(1, Math.max(0, raw / max)) : 0;
+        card.fill.style.width = (ratio * 100).toFixed(1) + '%';
+        card.pct.textContent = Math.round(ratio * 100) + '%';
+        if (perfResolveMax(name) != null) {
+            const realMax = perfResolveMax(name);
+            card.sub.textContent = perfFmt(raw * scale, digits) + ' / '
+                + perfFmt(realMax * scale, digits) + ' ' + (def.unit || '');
+        } else {
+            card.sub.textContent = '动态刻度 0 – ' + perfFmt(max, 0);
+        }
+    }
+
+    if (els.perfErrors) {
+        els.perfErrors.innerHTML = '';
+        for (const [key, value] of errors) {
+            const chip = document.createElement('div');
+            chip.className = 'perf-err-chip';
+            chip.textContent = '⚠ ' + key + ': ' + value;
+            els.perfErrors.appendChild(chip);
+        }
+    }
+}
+
+// 性能轮询专用 fetch：每个请求 6s 超时（大于网关 /slots 的 5s 上游超时），
+// 并登记在 perfInflight 里，停止轮询时统一 abort。
+const PERF_FETCH_TIMEOUT_MS = 6000;
+const perfInflight = new Set();
+
+function abortPerfRequests() {
+    for (const controller of perfInflight) {
+        try { controller.abort(); } catch { }
+    }
+    perfInflight.clear();
+}
+
+async function perfFetchJson(url) {
+    const controller = new AbortController();
+    perfInflight.add(controller);
+    const timer = setTimeout(() => controller.abort(), PERF_FETCH_TIMEOUT_MS);
+    try {
+        const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return await response.json();
+    } finally {
+        clearTimeout(timer);
+        perfInflight.delete(controller);
+    }
+}
+
+export async function fetchPerfSlots(runId = perfState.runId) {
+    try {
+        const data = await perfFetchJson(PERF_SLOTS_API);
+        if (!perfState.running || runId !== perfState.runId) return;
+        const slot = Array.isArray(data) && data.length ? data[0] : (data && typeof data === 'object' ? data : null);
+        perfState.slots = slot;
+        perfState.slotsOk = true;
+        perfState.slotsStale = false;
+    } catch {
+        // 切离标签主动 abort 时不标记为陈旧数据，避免切回时闪出误报
+        if (!perfState.running || runId !== perfState.runId) return;
+        // 模型高负载时 /slots 可能超时；保留上次成功的快照，不让 KV/预填充卡片闪成「—」
+        perfState.slotsStale = !!perfState.slots;
+        perfState.slotsOk = false;
+    }
+    // slots 一到位就立即刷新引擎指标卡片，不再被 metrics 那一路阻塞
+    renderPerfExtras();
+}
+
+export async function fetchPerfContext(runId = perfState.runId) {
+    try {
+        const data = await perfFetchJson(PERF_CONTEXT_API);
+        if (!perfState.running || runId !== perfState.runId) return;
+        perfState.context = (data && data.ok && data.pct) ? data : null;
+    } catch {
+        if (!perfState.running || runId !== perfState.runId) return;
+        // 保留上次成功快照，避免繁忙时卡片闪没
+    }
+    renderPerfExtras();
+}
+
+function renderPerfContextCard(staleNote = '') {
+    const card = $('perf-ctx-card');
+    const ring = $('perf-ctx-ring');
+    const ringValue = $('perf-ctx-ring-value');
+    const legend = $('perf-ctx-legend');
+    const sub = $('perf-ctx-sub');
+    if (!card || !ring || !ringValue || !legend || !sub) return;
+
+    // 环心显示「占窗口百分比」（来自 /slots）
+    const ratio = perfState.windowRatio;
+    ringValue.textContent = Number.isFinite(ratio) ? ratio.toFixed(1) + '%' : '—';
+
+    const ctx = perfState.context;
+    const hasCtx = !!(ctx && ctx.pct);
+    let dominantColor = '#4f7cff';
+    if (!hasCtx) {
+        // 无构成数据时：环显示窗口占用进度（紫色），图例仍常驻 8 项并显示「—」
+        dominantColor = '#b45bff';
+        ring.style.background = Number.isFinite(ratio)
+            ? `conic-gradient(#b45bff ${(ratio * 3.6).toFixed(2)}deg, var(--w-08) 0deg)`
+            : 'var(--w-08)';
+    } else {
+        // 整圈 = 窗口 100%，只亮起「占窗口比例」那么多弧，这段弧内部按各类占比分色。
+        // ratio 缺失（如空闲槽位未返回 n_prompt_tokens）时退化为整圈 100% 展示构成配色。
+        const span = Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio)) : 100;
+        let acc = 0;
+        const stops = [];
+        let maxPct = -1;
+        for (const part of PERF_CONTEXT_PARTS) {
+            const pct = contextPartPct(ctx, part.key);
+            if (pct == null) continue;
+            if (part.key !== 'template' && pct > maxPct) { maxPct = pct; dominantColor = part.color; }
+            const seg = span * pct / 100;
+            const start = acc;
+            const end = Math.min(span, acc + seg);
+            if (end > start) stops.push(`${part.color} ${start.toFixed(2)}% ${end.toFixed(2)}%`);
+            acc = end;
+        }
+        ring.style.background = stops.length
+            ? `conic-gradient(${stops.join(', ')}, var(--w-08) ${span.toFixed(2)}% 100%)`
+            : 'var(--w-08)';
+    }
+    // 环外柔光跟随占比最大的一类颜色（CSS 3D 层叠加，不改动态色段本身）
+    ring.style.setProperty('--ctx-glow', dominantColor);
+
+    const rows = PERF_CONTEXT_PARTS.map(part => {
+        const pct = contextPartPct(ctx, part.key);
+        const row = document.createElement('div');
+        row.className = 'perf-ctx-legend-row';
+        const sw = document.createElement('span');
+        sw.className = 'perf-ctx-swatch';
+        sw.style.background = part.color;
+        sw.style.setProperty('--c', part.color);
+        const name = document.createElement('span');
+        name.className = 'perf-ctx-name';
+        name.textContent = part.name;
+        const val = document.createElement('span');
+        val.className = 'perf-ctx-pct';
+        val.textContent = pct != null ? pct.toFixed(1) + '%' : '—';
+        row.append(sw, name, val);
+        return row;
+    });
+    legend.replaceChildren(...rows);
+    if (hasCtx) {
+        sub.textContent = (Number.isFinite(ratio) ? '占窗口 ' + ratio.toFixed(1) + '%' + staleNote + ' · ' : '')
+            + (ctx.exactTotal ? '精确分词' : '近似') + '共 ' + (ctx.total || 0).toLocaleString('zh-CN') + ' tok'
+            + (ctx.at ? ' · ' + new Date(ctx.at).toLocaleTimeString('zh-CN', { hour12: false }) : '');
+    } else {
+        sub.textContent = (Number.isFinite(ratio) ? '上下文窗口已占用 ' + ratio.toFixed(1) + '%' + staleNote : '等待 /slots 数据…')
+            + ' · 等待一次生成完成…';
+    }
+}
+
+export function renderPerfExtras() {
+    ensureTurnTimeCardPlacement();
+    renderTurnTimeCard();
+    // 1) 预填充耗时（事件驱动，来自聊天响应 timings.prompt_ms）
+    const timeCard = $('perf-prefill-time-card');
+    const timeValue = $('perf-prefill-time-value');
+    const timeSub = $('perf-prefill-time-sub');
+    if (timeCard && timeValue && timeSub) {
+        if (Number.isFinite(perfState.prefillMs)) {
+            const ms = perfState.prefillMs;
+            timeValue.textContent = ms >= 1000 ? (ms / 1000).toFixed(2) : ms.toFixed(0);
+            const unitEl = timeValue.parentElement.querySelector('.perf-unit');
+            if (unitEl) unitEl.textContent = ms >= 1000 ? 's' : 'ms';
+            const age = perfState.prefillAt ? Math.round((Date.now() - perfState.prefillAt) / 1000) : 0;
+            timeSub.textContent = '最近一次生成 · ' + (age < 1 ? '刚刚' : age + 's 前');
+            timeCard.classList.remove('is-error');
+        } else {
+            timeValue.textContent = '—';
+            const unitEl = timeValue.parentElement.querySelector('.perf-unit');
+            if (unitEl) unitEl.textContent = 'ms';
+            timeSub.textContent = '等待一次生成完成…';
+        }
+    }
+
+    // 2) 预填充进度（来自 /slots）
+    // n_prompt_tokens_processed 只统计"本次实际重算"的 token；命中 KV 前缀缓存的
+    // token（n_prompt_tokens_cache）无需重算、已就绪，必须一并计入进度，否则
+    // 缓存命中率高时进度会长期卡在极低值（如 4/7150），与实际已开始 decode 矛盾。
+    const progCard = $('perf-prefill-progress-card');
+    const progValue = $('perf-prefill-progress-value');
+    const progFill = $('perf-prefill-progress-fill');
+    const progSub = $('perf-prefill-progress-sub');
+    // 即使本轮请求失败也沿用上次成功的快照，仅加「上次数据」标注，避免卡片闪成「—」
+    const slot = perfState.slots;
+    const staleNote = perfState.slotsStale ? ' · 上次数据' : '';
+    if (progCard && progValue && progFill && progSub) {
+        const total = slot ? Number(slot.n_prompt_tokens) : NaN;
+        const processed = slot ? Number(slot.n_prompt_tokens_processed) : NaN;
+        const cached = slot ? Number(slot.n_prompt_tokens_cache) : NaN;
+        const processedOk = Number.isFinite(processed) ? processed : 0;
+        const cachedOk = Number.isFinite(cached) ? cached : 0;
+        if (Number.isFinite(total) && total > 0 && (Number.isFinite(processed) || Number.isFinite(cached))) {
+            const done = Math.min(total, processedOk + cachedOk);
+            const pct = Math.min(100, Math.max(0, (done / total) * 100));
+            progValue.textContent = pct.toFixed(1);
+            progFill.style.width = pct.toFixed(1) + '%';
+            progSub.textContent = '缓存 ' + Math.round(cachedOk) + ' + 计算 ' + Math.round(processedOk)
+                + ' / ' + Math.round(total) + ' tok'
+                + (slot.is_processing ? ' · 处理中' : ' · 空闲') + staleNote;
+            progCard.classList.remove('is-error');
+        } else {
+            progValue.textContent = '—';
+            progFill.style.width = '0%';
+            progSub.textContent = (perfState.slotsOk || perfState.slotsStale) ? '本轮无待处理 prompt' : '/slots 不可用';
+        }
+    }
+
+    // 3) 合并卡片：占窗口百分比写入环心，构成写进环与图例
+    const kvUsed = $('perf-kv-used');
+    const kvTotal = $('perf-kv-total');
+    const kvState = $('perf-kv-state');
+    const nCtx = slot ? Number(slot.n_ctx) : NaN;
+    const rawUsed = slot && slot.n_prompt_tokens != null ? Number(slot.n_prompt_tokens) : NaN;
+    // llama.cpp 空闲槽位省略 n_prompt_tokens：回退到最近一次实测的 prompt 总量（无则用 0），
+    // 避免「已用 / 总量 / 状态」和环心全部闪成「—」。
+    const fallbackUsed = perfState.context && Number.isFinite(Number(perfState.context.total))
+        ? Number(perfState.context.total)
+        : 0;
+    const nUsed = Number.isFinite(rawUsed) ? rawUsed : fallbackUsed;
+    if (Number.isFinite(nCtx) && nCtx > 0 && slot) {
+        perfState.windowRatio = Math.min(100, Math.max(0, (nUsed / nCtx) * 100));
+        if (kvUsed) kvUsed.textContent = Math.round(nUsed).toLocaleString('zh-CN') + ' tok';
+        if (kvTotal) kvTotal.textContent = Math.round(nCtx).toLocaleString('zh-CN') + ' tok';
+        if (kvState) kvState.textContent = slot.is_processing ? '处理中' : '空闲';
+    } else {
+        perfState.windowRatio = null;
+        if (kvUsed) kvUsed.textContent = '—';
+        if (kvTotal) kvTotal.textContent = '—';
+        if (kvState) kvState.textContent = '—';
+    }
+    renderPerfContextCard(staleNote);
+}
+
+export async function fetchPerfData() {
+    if (!perfState.running) return;
+    const runId = perfState.runId;
+    // 8765 采集器与 8080 /slots（经 8091 同源代理）互不依赖，任意一个失败不影响另一个。
+    await Promise.all([
+        (async () => {
+            try {
+                const data = await perfFetchJson(PERF_API_BASE);
+                if (!perfState.running || runId !== perfState.runId) return;
+                renderPerfData(data);
+            } catch {
+                if (!perfState.running || runId !== perfState.runId) return;
+                renderPerfOffline();
+            }
+        })(),
+        fetchPerfSlots(runId),
+        fetchPerfContext(runId)
+    ]);
+    if (!perfState.running || runId !== perfState.runId) return;
+    renderPerfExtras();
+    if (perfState.running && runId === perfState.runId) {
+        perfState.timer = setTimeout(fetchPerfData, PERF_POLL_MS);
+    }
+}
+
+export function startPerfPolling() {
+    if (perfState.running) return;
+    perfState.running = true;
+    perfState.runId++;
+    drawPerfTmChart();
+    if (!tmTimer) tmTimer = setInterval(() => { if (perfState.running) drawPerfTmChart(); }, 250);
+    fetchPerfData();
+}
+
+export function stopPerfPolling() {
+    if (!perfState.running) return;
+    perfState.running = false;
+    perfState.runId++;
+    if (perfState.timer) {
+        clearTimeout(perfState.timer);
+        perfState.timer = null;
+    }
+    if (tmTimer) {
+        clearInterval(tmTimer);
+        tmTimer = null;
+    }
+    tmHoverT = null;
+    // 中止在途请求，避免卡住的请求拖住后续轮询
+    abortPerfRequests();
+}
+
+export function syncPerfPolling() {
+    if (state.previewOpen && state.sidebarTab === 'perf' && !document.hidden) {
+        startPerfPolling();
+    } else {
+        stopPerfPolling();
+    }
+}
+
+export function initPerfMonitor() {
+    ensureTurnTimeCardPlacement();
+    renderTurnTimeCard();
+    initPerfTaskManagerCard();
+    document.addEventListener('visibilitychange', syncPerfPolling);
+    syncPerfPolling();
+}

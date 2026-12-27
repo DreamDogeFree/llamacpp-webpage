@@ -1,4 +1,5 @@
 import { FOLDER_STORAGE_KEY, MODEL_OPTIONS, MODEL_STORAGE_KEY, STORAGE_KEY, TOOL_LOG_STORAGE_KEY, TRASH_STORAGE_KEY, UI_STATE_KEY } from './config.js';
+import { emit } from './events.js';
 import { pickHeroGreeting } from './utils.js';
 
 export function loadConversations() {
@@ -133,6 +134,8 @@ export const state = {
     tempConversation: null,
     tempReturnId: null,
     selectedModelName: loadSelectedModelName(),
+    // 当前运行模型是否支持图片输入（来自 /health 的 vision 字段）：null=未知（不拦截），false=不支持
+    modelVision: null,
     thinkingEnabled: loadThinkingEnabled(),
     trash: loadTrash(),
     toolLogs: loadToolLogs(),
@@ -204,6 +207,8 @@ export function saveConversations() {
     } catch (error) {
         notifyStorageError('Stage C', error);
     }
+    // 通知对话文件同步模块（增量落盘到 data/conversations/<id>.json）
+    emit('conversations:saved');
 }
 
 export function saveFolders() {

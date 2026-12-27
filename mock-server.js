@@ -50,6 +50,8 @@ const LLAMA_TOOLS_API = process.env.LLAMA_TOOLS_API || 'http://127.0.0.1:8090';
 const LLAMA_WEB_API = process.env.LLAMA_WEB_API || 'http://127.0.0.1:8080';
 let mockSlotsTick = 0;
 let mockMetricsTick = 0;
+// mock 模式下模拟当前模型是否支持图片输入（默认支持）；测试可通过 POST /mock/vision 切换
+let mockVision = true;
 const KEEPALIVE_MS = 1500;
 const CHUNK_SIZE = 5;
 const CHUNK_DELAY_MS = 45;
@@ -451,19 +453,31 @@ app.get('/health', async (req, res) => {
     // 探测真实模型（llama.cpp 8080）是否在线，与网关自身状态分开上报。
     // 前端据此显示"已连接 / 未连接"。mock 模式没有真实模型，视为在线。
     let modelOk = true;
+    // 当前模型是否支持图片输入：true/false；null = 未知（探测失败或老网关未上报，前端不拦截）
+    let vision = null;
     if (UPSTREAM === 'real') {
-        try {
-            // 与 /api/perf/slots 一致用 3s：模型繁忙（图重分配/上下文压缩）时 1.5s 易误判离线
-            const r = await fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(3000) });
-            modelOk = r.ok;
-        } catch {
-            modelOk = false;
+        // 与 /api/perf/slots 一致用 3s：模型繁忙（图重分配/上下文压缩）时 1.5s 易误判离线
+        const [slotsRes, propsRes] = await Promise.allSettled([
+            fetch(LLAMA_WEB_API + '/slots', { signal: AbortSignal.timeout(3000) }),
+            fetch(LLAMA_WEB_API + '/props', { signal: AbortSignal.timeout(3000) })
+        ]);
+        modelOk = slotsRes.status === 'fulfilled' && slotsRes.value.ok;
+        if (propsRes.status === 'fulfilled' && propsRes.value.ok) {
+            try {
+                const props = await propsRes.value.json();
+                if (props && props.modalities && typeof props.modalities.vision === 'boolean') {
+                    vision = props.modalities.vision;
+                }
+            } catch { /* 解析失败按未知处理 */ }
         }
+    } else {
+        vision = mockVision;
     }
     res.json({
         name: 'LlamaTools Frontend Gateway',
         status: 'running',
         model_ok: modelOk,
+        vision,
         mode: UPSTREAM,
         port: PORT,
         scenarios: UPSTREAM === 'mock' ? [...SCENARIOS] : [],
@@ -471,28 +485,74 @@ app.get('/health', async (req, res) => {
     });
 });
 
+// 仅 mock 模式：切换"当前模型是否支持图片"，供冒烟测试验证发送前拦截
+app.post('/mock/vision', express.json({ limit: '4kb' }), (req, res) => {
+    if (UPSTREAM !== 'mock') return res.status(404).json({ error: { message: 'mock only' } });
+    mockVision = !(req.body && req.body.vision === false);
+    res.json({ vision: mockVision });
+});
+
 if (UPSTREAM === 'real') {
+    // 注意：本机 http-proxy-middleware 是 v4（不支持 v2 的 onError / onProxyReq / onProxyRes 顶层写法，
+    // 也不支持顶层 fixRequestBody 布尔值），事件统一走 on: { proxyReq, proxyRes, error }。
+    // 关闭上游 keep-alive socket 复用，避免复用上游已关闭的空闲连接导致 ECONNRESET（曾被默认插件误报为 504）。
+    const http = require('node:http');
+    const upstreamAgent = new http.Agent({ keepAlive: false });
+    const proxyErrorLog = path.join(__dirname, 'data', 'proxy-errors.log');
+
+    function describeUpstreamError(err) {
+        const code = (err && err.code) || 'UNKNOWN';
+        if (code === 'ECONNREFUSED') return { status: 502, hint: 'LlamaTools (8090) 拒绝连接：服务未启动或正在重启' };
+        if (code === 'ECONNRESET') return { status: 502, hint: 'LlamaTools (8090) 在返回响应前重置了连接' };
+        if (code === 'ETIMEDOUT') return { status: 504, hint: '连接 LlamaTools (8090) 超时' };
+        if (code === 'ENOTFOUND') return { status: 502, hint: '无法解析 LlamaTools 上游地址' };
+        return { status: 502, hint: 'LlamaTools 上游连接异常' };
+    }
+
+    function logProxyError(err, req) {
+        try {
+            const entry = {
+                at: new Date().toISOString(),
+                method: req && req.method,
+                url: req && req.url,
+                code: (err && err.code) || null,
+                message: err && err.message,
+                stack: err && err.stack ? String(err.stack).split('\n').slice(0, 4).join(' | ') : ''
+            };
+            console.error('[Proxy]', JSON.stringify(entry));
+            fs.mkdirSync(path.dirname(proxyErrorLog), { recursive: true });
+            fs.appendFileSync(proxyErrorLog, JSON.stringify(entry) + '\n', 'utf8');
+        } catch { }
+    }
+
     const proxyOptions = {
         target: LLAMA_TOOLS_API,
         changeOrigin: true,
+        agent: upstreamAgent,
         logLevel: 'silent',
-        fixRequestBody,
-        onProxyReq(proxyReq, req, res) {
-            res.on('close', () => {
-                if (!res.writableEnded) proxyReq.destroy();
-            });
-        },
-        onProxyRes(proxyRes) {
-            proxyRes.headers['cache-control'] = 'no-cache, no-transform';
-            proxyRes.headers['x-accel-buffering'] = 'no';
-        },
-        onError(error, req, res) {
-            console.error('[Proxy]', error.message);
-            if (res && !res.headersSent) {
-                res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-                res.end(JSON.stringify({
-                    error: { message: 'LlamaTools upstream unavailable', detail: error.message }
-                }));
+        on: {
+            proxyReq(proxyReq, req, res) {
+                fixRequestBody(proxyReq, req);
+                req._proxyStartedAt = Date.now();
+                res.on('close', () => {
+                    if (!res.writableEnded) proxyReq.destroy();
+                });
+            },
+            proxyRes(proxyRes) {
+                proxyRes.headers['cache-control'] = 'no-cache, no-transform';
+                proxyRes.headers['x-accel-buffering'] = 'no';
+            },
+            error(error, req, res) {
+                logProxyError(error, req);
+                if (res && typeof res.writeHead === 'function' && !res.headersSent) {
+                    const { status, hint } = describeUpstreamError(error);
+                    const code = (error && error.code) || 'UNKNOWN';
+                    res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end(hint + ' [' + code + ']');
+                } else if (res && !res.writableEnded && typeof res.end === 'function') {
+                    // 流式过程中上游断开：结束当前流，避免前端挂死
+                    try { res.end(); } catch { }
+                }
             }
         }
     };
@@ -843,6 +903,58 @@ app.get('/api/files', async (req, res) => {
     }
 });
 
+// 按文件名在工作区里查找文件（消息里只有文件名、没给出目录时的兜底定位）：
+// 广度优先、限制深度与扫描目录数，跳过依赖/构建等重目录；命中结果按修改时间倒序，最多返回 12 个。
+const FIND_SKIP_DIRS = new Set([
+    'node_modules', '.git', '.drafts', '.svn', '.hg', 'dist', 'build', 'out', 'vendor',
+    '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.cache', 'target', '.idea', '.vscode',
+    '.pytest_cache', '.mypy_cache', '.tox', 'coverage', '.turbo'
+]);
+app.get('/api/files/find', async (req, res) => {
+    const name = String(req.query.name || '').trim();
+    if (!name || name.length > 160 || /[\\/]/.test(name) || name === '.' || name === '..') {
+        return res.json({ ok: false, error: 'invalid name', matches: [] });
+    }
+    const lower = name.toLowerCase();
+    const MAX_DEPTH = 6;
+    const MAX_DIRS = 500;
+    const MAX_MATCHES = 12;
+    const matches = [];
+    const queue = [{ dir: WORKSPACE_ROOT, rel: '', depth: 0 }];
+    let visited = 0;
+    while (queue.length && visited < MAX_DIRS && matches.length < MAX_MATCHES) {
+        const { dir, rel, depth } = queue.shift();
+        visited++;
+        let entries;
+        try {
+            entries = await fsp.readdir(dir, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        for (const entry of entries) {
+            if (matches.length >= MAX_MATCHES) break;
+            const childRel = rel ? rel + '/' + entry.name : entry.name;
+            if (entry.isDirectory()) {
+                if (depth + 1 > MAX_DEPTH || FIND_SKIP_DIRS.has(entry.name)) continue;
+                queue.push({ dir: path.join(dir, entry.name), rel: childRel, depth: depth + 1 });
+            } else if (entry.name.toLowerCase() === lower) {
+                let mtime = '';
+                let size = 0;
+                try {
+                    const stat = await fsp.stat(path.join(dir, entry.name));
+                    mtime = stat.mtime.toISOString();
+                    size = stat.size;
+                } catch {
+                    // 读取失败仍返回路径，前端定位时再校验
+                }
+                matches.push({ path: childRel, name: entry.name, size, mtime });
+            }
+        }
+    }
+    matches.sort((a, b) => String(b.mtime).localeCompare(String(a.mtime)));
+    res.json({ ok: true, name, matches });
+});
+
 // 目录变更监听：前端给每个已加载目录订阅一次，文件移动/新建/删除后即时刷新目录树。
 app.get('/api/files/watch', async (req, res) => {
     const resolved = resolveWorkspacePath(req.query.path);
@@ -1053,6 +1165,104 @@ app.get('/api/file/watch', async (req, res) => {
 
     req.on('close', cleanup);
     res.on('close', cleanup);
+});
+
+// 文件行三点菜单动作：打开文件位置（资源管理器选中）/ 复制绝对路径 / 用默认程序打开。
+// 路径严格限制在工作区根目录内且必须是已存在的文件，避免执行任意命令。
+app.post('/api/file/action', express.json({ limit: '16kb' }), async (req, res) => {
+    const action = req.body && req.body.action;
+    const resolved = resolveWorkspacePath(req.body && req.body.path);
+    if (!resolved || !['reveal', 'copy-path', 'open'].includes(action)) {
+        return res.status(400).json({ ok: false, error: { message: 'invalid path or action' } });
+    }
+    try {
+        if (!(await isWithinRealRoot(resolved.target))) {
+            return res.status(403).json({ ok: false, error: { message: 'path outside workspace' } });
+        }
+        const stat = await fsp.stat(resolved.target);
+        if (!stat.isFile()) {
+            return res.status(400).json({ ok: false, error: { message: 'not a file' } });
+        }
+    } catch {
+        return res.status(404).json({ ok: false, error: { message: 'file not found' } });
+    }
+
+    const abs = resolved.target;
+    // 不能设 windowsHide: true：它会传 CREATE_NO_WINDOW，导致 explorer /select 不弹出资源管理器窗口。
+    // explorer /select 即便成功弹窗也可能返回非 0 退出码，这里只记录日志、不影响响应。
+    const run = (file, args) => execFile(file, args, { windowsHide: false }, err => {
+        if (err) console.error('[file/action]', action, err.message);
+    });
+
+    if (action === 'copy-path') {
+        return res.json({ ok: true, path: abs });
+    }
+    if (action === 'reveal') {
+        run('explorer.exe', ['/select,', abs]);
+    } else if (action === 'open') {
+        // start 的第一个带引号参数是窗口标题，留空避免含空格路径被当成标题
+        run('cmd.exe', ['/c', 'start', '', abs]);
+    }
+    return res.json({ ok: true });
+});
+
+// ---- 对话文件落盘：每个对话保存为 data/conversations/<id>.json ----
+// 前端每次 saveConversations 后增量同步到磁盘；「对话属性 → 打开对话所在的位置」据此在资源管理器中定位。
+// 目录可用 CONVERSATIONS_DIR 覆盖（冒烟测试等场景指向临时目录，避免污染项目数据）。
+const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || path.join(__dirname, 'data', 'conversations');
+
+function safeConversationId(raw) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    return /^[A-Za-z0-9_-]{1,80}$/.test(id) ? id : '';
+}
+
+function conversationFilePath(id) {
+    return path.join(CONVERSATIONS_DIR, id + '.json');
+}
+
+async function writeConversationFile(id, data) {
+    const file = conversationFilePath(id);
+    await fsp.mkdir(CONVERSATIONS_DIR, { recursive: true });
+    await fsp.writeFile(file, JSON.stringify(data == null ? {} : data, null, 2), 'utf8');
+    return file;
+}
+
+app.post('/api/conversation/save', express.json({ limit: '32mb' }), async (req, res) => {
+    const id = safeConversationId(req.body && req.body.id);
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid conversation id' });
+    try {
+        const file = await writeConversationFile(id, req.body.data);
+        res.json({ ok: true, path: file });
+    } catch (error) {
+        res.status(500).json({ ok: false, error: error.message });
+    }
+});
+
+app.post('/api/conversation/delete', express.json({ limit: '4kb' }), async (req, res) => {
+    const id = safeConversationId(req.body && req.body.id);
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid conversation id' });
+    try {
+        await fsp.unlink(conversationFilePath(id));
+    } catch { /* 文件不存在时忽略 */ }
+    res.json({ ok: true });
+});
+
+app.post('/api/conversation/reveal', express.json({ limit: '32mb' }), async (req, res) => {
+    const id = safeConversationId(req.body && req.body.id);
+    if (!id) return res.status(400).json({ ok: false, error: 'invalid conversation id' });
+    const file = conversationFilePath(id);
+    try {
+        // 带了最新数据就顺手落盘，保证打开的是当前内容
+        if (req.body && req.body.data) await writeConversationFile(id, req.body.data);
+        await fsp.access(file);
+    } catch {
+        return res.status(404).json({ ok: false, error: 'conversation file not found' });
+    }
+    // 不能设 windowsHide: true：会传 CREATE_NO_WINDOW，explorer /select 不弹窗（同 /api/file/action）
+    execFile('explorer.exe', ['/select,', file], { windowsHide: false }, err => {
+        if (err) console.error('[conversation/reveal]', err.message);
+    });
+    res.json({ ok: true, path: file });
 });
 
 // ---- 草稿本查询与删除接口（只暴露工作区相对路径，绝不向调用方泄露镜像物理路径） ----

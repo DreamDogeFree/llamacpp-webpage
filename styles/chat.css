@@ -328,6 +328,22 @@ html[data-theme="day"] .reasoning-panel.is-active > summary::after {
   padding: 0 12px;
 }
 .msg-editor-images .image-thumb { width: 64px; height: 64px; }
+.msg-editor-images.unsupported .image-thumb {
+  border-color: rgba(239, 71, 111, .75);
+  box-shadow: 0 0 0 1px rgba(239, 71, 111, .35);
+}
+/* 编辑气泡：当前模型不支持图片时的发送前提示 */
+.msg-editor-warning {
+  margin: 2px 12px 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 71, 111, .38);
+  background: rgba(239, 71, 111, .10);
+  color: #ff8a8a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.msg-editor-warning.pulse { animation: composer-vision-shake .3s ease; }
 .msg-editor-actions {
   display: flex; justify-content: flex-end; gap: 6px;
   padding: 8px 12px 10px;

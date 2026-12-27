@@ -24,6 +24,50 @@ function streamingRenderInterval(length) {
     return 50;
 }
 
+/* ===== 链接分类：本地文件链接 vs 外站链接 =====
+ * markdown-it 的 linkify 会把「文件名.扩展名」当成域名（.py 巴拉圭 / .md 摩尔多瓦 / .sh / .rs / .pl / .so 等
+ * 都是国家顶级域），例如 soccer25.py → http://soccer25.py；旧逻辑统一 target=_blank，点开就在新标签页
+ * 当网站打开。这里把「文件名样式的文本 / 相对路径 / file:// 链接」识别成本地文件链接，交给文件区定位预览。 */
+const LOCAL_FILE_EXTS = new Set([
+    'py', 'pyw', 'pyi', 'pyx', 'md', 'markdown', 'mdx', 'rst', 'txt', 'log', 'json', 'jsonl', 'jsonc',
+    'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'css', 'scss', 'sass', 'less', 'html', 'htm', 'vue', 'svelte', 'astro',
+    'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psm1', 'psd1',
+    'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env', 'xml', 'svg', 'csv', 'tsv', 'sql',
+    'go', 'rs', 'java', 'kt', 'kts', 'scala', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'cs', 'vb',
+    'rb', 'php', 'lua', 'r', 'jl', 'swift', 'dart', 'm', 'mm', 'asm', 's', 'ipynb', 'proto', 'graphql', 'gql',
+    'lock', 'gitignore', 'gitattributes', 'editorconfig', 'diff', 'patch', 'bak', 'tmp', 'old', 'orig',
+    'so', 'dll', 'dylib', 'exe', 'o', 'obj', 'class', 'jar', 'war', 'whl', 'egg', 'wasm',
+    'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+    'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'mp3', 'wav', 'ogg', 'flac', 'mp4', 'mov', 'avi', 'mkv', 'webm',
+    'db', 'sqlite', 'sqlite3', 'tf', 'tfvars', 'plist', 'apk', 'ipa', 'deb', 'rpm', 'msi', 'psd', 'fig', 'blend',
+    'gltf', 'glb', 'stl', 'fbx'
+]);
+
+// 明确的外站/协议链接（file: 不算，按本地文件处理）
+const EXTERNAL_SCHEME_RE = /^(?:https?:|mailto:|tel:|ftp:|ftps:|sms:|geo:|data:|blob:)/i;
+
+// 文本最后一段是否「文件名.代码/文档扩展名」（扩展名清单刻意不含 .io/.ai 等常见网站后缀，避免误伤 claude.ai / github.io）
+function looksLikeLocalFileName(text) {
+    const value = String(text || '').trim();
+    if (!value || value.length > 260 || /\s/.test(value)) return false;
+    const base = value.split(/[\\/]/).pop() || '';
+    const match = base.match(/\.([A-Za-z0-9]{1,12})$/);
+    return !!(match && LOCAL_FILE_EXTS.has(match[1].toLowerCase()));
+}
+
+// 还原 Markdown 链接里的本地路径：去掉 file:// 前缀并做 URL 解码
+function normalizeLocalHref(href) {
+    let value = String(href || '').trim();
+    if (!value) return '';
+    if (/^file:\/{2,3}/i.test(value)) value = value.replace(/^file:\/{2,3}/i, '');
+    try {
+        value = decodeURIComponent(value);
+    } catch {
+        // 非法百分号序列：保留原样
+    }
+    return value;
+}
+
 export function initRichRenderer() {
     if (richMd || !window.markdownit || !window.DOMPurify || !window.katex || !window.texmath) return;
     try {
@@ -38,8 +82,41 @@ export function initRichRenderer() {
         const defaultLinkOpen = md.renderer.rules.link_open
             || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
         md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-            tokens[idx].attrSet('target', '_blank');
-            tokens[idx].attrSet('rel', 'noopener noreferrer');
+            const token = tokens[idx];
+            const href = token.attrGet('href') || '';
+            const next = tokens[idx + 1];
+            const linkText = next && next.type === 'text' ? next.content : '';
+            const isAuto = token.info === 'auto';
+
+            // 1) linkify 把文件名误判成域名：soccer25.py → http://soccer25.py
+            //    （.py/.md/.sh/.rs/.pl/.so... 恰好都是国家顶级域），按本地文件处理，不新开标签页
+            let fileHint = '';
+            if (isAuto && /^https?:\/\//i.test(href)) {
+                const host = href.replace(/^https?:\/\//i, '').split(/[/?#]/)[0];
+                if (looksLikeLocalFileName(host)) {
+                    fileHint = linkText && looksLikeLocalFileName(linkText) ? linkText.trim() : host;
+                } else if (looksLikeLocalFileName(linkText)) {
+                    fileHint = linkText.trim();
+                }
+            } else if (!isAuto && href && !href.startsWith('#') && !EXTERNAL_SCHEME_RE.test(href)) {
+                // 2) 显式 Markdown 链接：相对路径 / file:// / 盘符路径 → 本地文件链接
+                const hint = normalizeLocalHref(href);
+                if (hint && looksLikeLocalFileName(hint)) fileHint = hint;
+            }
+
+            if (fileHint) {
+                token.attrSet('href', fileHint);
+                token.attrSet('class', 'md-file-link');
+                token.attrSet('data-file-path', fileHint);
+                token.attrSet('title', '打开并预览 ' + fileHint);
+                return defaultLinkOpen(tokens, idx, options, env, self);
+            }
+            // 页内锚点保持普通链接，不新开标签
+            if (href.startsWith('#')) {
+                return defaultLinkOpen(tokens, idx, options, env, self);
+            }
+            token.attrSet('target', '_blank');
+            token.attrSet('rel', 'noopener noreferrer');
             return defaultLinkOpen(tokens, idx, options, env, self);
         };
         // 不支持模型输出 markdown 图片：避免远程图片追踪与布局污染。
@@ -379,6 +456,19 @@ function resolveInlineCodePath(records, codeText) {
 }
 
 function enhanceFileLinks(container, records) {
+    // 链接形式的文件引用（linkify 误判成域名的文件名 / 相对路径 Markdown 链接）：
+    // 有工具日志记录时校正成完整相对路径（只写了文件名也能定位到真实目录）；没命中则保留原始提示，
+    // 点击时再由文件区按文件名在工作区里查找。
+    container.querySelectorAll('a.md-file-link[data-file-path]').forEach(link => {
+        const raw = link.dataset.filePath || '';
+        const resolved = resolveInlineCodePath(records, raw) || resolveInlineCodePath(records, link.textContent || '');
+        const finalPath = resolved || raw;
+        if (finalPath && finalPath !== raw) {
+            link.dataset.filePath = finalPath;
+            link.setAttribute('href', finalPath);
+        }
+        if (finalPath) link.title = '打开并预览 ' + finalPath;
+    });
     if (!records.length) return;
     container.querySelectorAll('code').forEach(code => {
         if (code.closest('pre') || code.classList.contains('md-file-link')) return;

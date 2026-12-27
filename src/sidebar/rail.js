@@ -1,10 +1,365 @@
 import { els } from '../core/dom.js';
 
-/* ===== 用户输入快速定位：右侧居中对称刻度 + 悬停居中列表面板 ===== */
+/* ===== 用户输入快速定位：右侧居中对称刻度 + 悬停展开列表面板 ===== */
 
 export const RAIL_MAX_DASHES = 21;   // 可见横线数量上限（奇数，保证严格中心对称）
 export const RAIL_DASH_GAP = 12;    // 相邻横线间距（px），比之前小很多
 let cachedSummaries = [];           // renderRail 时缓存各用户消息摘要，避免滚动帧重复 querySelector + 读 textContent
+
+// 展开/收起动画：竖列横条与面板行内横条是「同一个东西」，
+// 用 Web Animations API 让竖列横条本身飞向（或飞回）面板中对应行的位置。
+// 节奏上横条先行：横条先飞、先落位，面板背景延迟淡入并在横条落位后才完全成形，
+// 避免面板先到位、横条像在追赶的延迟感。
+const RAIL_FLIGHT_DURATION = 230;      // 横条飞行时长（先动先落）
+const RAIL_PANEL_DURATION = 260;       // 面板滑入/缩放总时长（比横条慢一拍）
+const RAIL_PANEL_FADE_DURATION = 220;  // 面板背景淡入时长
+const RAIL_PANEL_FADE_DELAY = 40;      // 面板背景略晚于横条起步：横条先飞出来，面板在横条身后成形
+const RAIL_TEXT_DURATION = 180;
+const RAIL_TEXT_DELAY = 110;
+const RAIL_CLOSE_DURATION = 190;
+const RAIL_CLOSE_FADE_DURATION = 150;
+const RAIL_EASE_FLIGHT = 'cubic-bezier(.25, .46, .45, .94)';
+const RAIL_EASE_PANEL = 'cubic-bezier(.25, .46, .45, .94)';
+const RAIL_EASE_CLOSE = 'cubic-bezier(.4, 0, .6, 1)';
+const RAIL_CLOSE_DELAY = 90;        // 鼠标离开后延迟收起，避免从竖列移入面板的瞬间误关
+
+const railState = {
+    open: false,
+    flying: false,
+    direction: '',                  // 'open' | 'close' | ''
+    animations: [],
+    closeTimer: null,
+    token: 0,                       // 递增令牌：打断在途动画后忽略旧回调
+    pointer: null,                  // 指针最近一次在竖列上的位置（用于展开瞬间判断指针压在哪一行）
+};
+
+function clearCloseTimer() {
+    if (railState.closeTimer != null) {
+        clearTimeout(railState.closeTimer);
+        railState.closeTimer = null;
+    }
+}
+
+function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function cancelRailAnimations() {
+    for (const anim of railState.animations) {
+        try { anim.cancel(); } catch { /* 已结束 */ }
+    }
+    railState.animations = [];
+}
+
+function clearSourceMarks() {
+    if (!els.msgRailList) return;
+    for (const item of els.msgRailList.children) {
+        item.classList.remove('rail-dash-source');
+        const mark = item.querySelector('.msg-rail-item-dash');
+        // 飞行期间锁定宽度用的内联样式，落位/打断时一并还原
+        if (mark && mark.style.width) mark.style.width = '';
+    }
+}
+
+function resetRailState() {
+    clearCloseTimer();
+    railState.token++;
+    cancelRailAnimations();
+    clearSourceMarks();
+    if (els.msgRail) els.msgRail.classList.remove('is-open', 'is-flying');
+    railState.open = false;
+    railState.flying = false;
+    railState.direction = '';
+}
+
+// 三档横条长度（A 基础最短 / B 仅面板内被指向的未选中行 / C 选中行与收起时高亮行）
+function railWidths() {
+    const cs = getComputedStyle(els.msgRail);
+    const read = (name, fallback) => {
+        const value = parseFloat(cs.getPropertyValue(name));
+        return Number.isFinite(value) && value > 0 ? value : fallback;
+    };
+    return {
+        a: read('--rail-w-a', 9),
+        b: read('--rail-w-b', 13),
+        c: read('--rail-w-c', 17),
+    };
+}
+
+function itemMarkWidth(item, widths, hoveredItem) {
+    if (item.classList.contains('active')) return widths.c;
+    return item === hoveredItem ? widths.b : widths.a;
+}
+
+function isItemVisibleInPanel(item, panelRect) {
+    const r = item.getBoundingClientRect();
+    return r.height > 0 && r.top >= panelRect.top + 2 && r.bottom <= panelRect.bottom - 2;
+}
+
+// 把当前项滚动到面板视口中部，使面板可见行与竖列横条窗口对齐
+function centerItemInPanel(panel, item) {
+    const target = item.offsetTop - (panel.clientHeight - item.offsetHeight) / 2;
+    const max = Math.max(0, panel.scrollHeight - panel.clientHeight);
+    panel.scrollTop = Math.max(0, Math.min(max, target));
+}
+
+// 以横条的基础布局矩形为原点，算出把视觉矩形放到 rect 所需的位移关键帧
+function flightKeyframe(rect, width, baseRect) {
+    const dx = rect.right - baseRect.right;
+    const dy = (rect.top + rect.height / 2) - (baseRect.top + baseRect.height / 2);
+    return {
+        transform: 'translate(' + dx + 'px, ' + dy + 'px) translateY(-50%)',
+        width: width + 'px',
+    };
+}
+
+function openRail() {
+    if (!els.msgRail || !els.msgRailDashes || !els.msgRailList || !els.msgRailPanel) return;
+    if (els.msgRail.classList.contains('hidden')) return;
+    // 已在展开中 / 已完全展开：无需重复触发
+    if (railState.open && (!railState.flying || railState.direction === 'open')) return;
+    clearCloseTimer();
+
+    const dashes = Array.from(els.msgRailDashes.children);
+    const items = Array.from(els.msgRailList.children);
+    if (!dashes.length || !items.length) return;
+
+    railState.token++;
+    const token = railState.token;
+    // 可能正在收起飞行途中被重新指到：记录当前视觉位置以便无缝接续
+    const wasFlying = railState.flying;
+    const prevRects = wasFlying ? dashes.map(d => d.getBoundingClientRect()) : null;
+
+    cancelRailAnimations();
+    clearSourceMarks();
+    els.msgRail.classList.remove('is-flying');
+    updateRailMarkers();
+
+    const panel = els.msgRailPanel;
+    const activeIndex = items.findIndex(item => item.classList.contains('active'));
+    const activeItem = items[activeIndex >= 0 ? activeIndex : 0] || items[0];
+
+    // 先切到最终布局（面板可见，但动画尚未开始），在同一帧内完成测量
+    els.msgRail.classList.add('is-open', 'is-flying');
+    railState.open = true;
+    railState.flying = true;
+    railState.direction = 'open';
+    centerItemInPanel(panel, activeItem);
+
+    // 指针此刻压在哪一行上：面板刚变为可命中时 :hover 链还没刷新，
+    // 直接用指针坐标和行矩形做几何判定，让该行横条飞行时就按 B 档落位，
+    // 否则它会先按 A 档落下、交接时再跳成 B 档（看起来像落位后又偏移一下）。
+    let hoveredItem = null;
+    if (railState.pointer) {
+        const px = railState.pointer.x;
+        const py = railState.pointer.y;
+        for (const item of items) {
+            const r = item.getBoundingClientRect();
+            if (px >= r.left && px <= r.right && py >= r.top && py <= r.bottom) {
+                hoveredItem = item;
+                break;
+            }
+        }
+    }
+
+    const baseRects = dashes.map(d => d.getBoundingClientRect());
+
+    if (prefersReducedMotion()) {
+        els.msgRail.classList.remove('is-flying');
+        railState.flying = false;
+        const anim = panel.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: 'ease-out' });
+        railState.animations = [anim];
+        anim.finished.catch(() => {}).then(() => {
+            if (railState.token !== token) return;
+            cancelRailAnimations();
+        });
+        return;
+    }
+
+    const panelRect = panel.getBoundingClientRect();
+    const widths = railWidths();
+    const anims = [];
+
+    // 注意：所有目标位置必须先量完再启动任何面板动画。
+    // WAAPI 动画创建即生效，若先 panel.animate() 再量行内横条，
+    // 量到的是面板起始帧（translateX(10px) scale(.97)）里的位置，
+    // 横条会多飞约 10px，落位切换时再向左跳一下。
+    // 竖列横条本身飞向对应行的行内横条位置
+    for (let k = 0; k < dashes.length; k++) {
+        const dash = dashes[k];
+        const baseRect = baseRects[k];
+        const index = Number(dash.dataset.index);
+        const item = Number.isFinite(index) ? items[index] : null;
+        if (!baseRect) continue;
+        if (!item || !isItemVisibleInPanel(item, panelRect)) {
+            // 面板视口之外的行：对应的竖列横条直接淡出
+            anims.push(dash.animate([
+                { opacity: 1 },
+                { opacity: 0 },
+            ], { duration: 140, easing: 'ease-out', fill: 'both' }));
+            continue;
+        }
+        const mark = item.querySelector('.msg-rail-item-dash');
+        if (!mark) continue;
+        const targetRect = mark.getBoundingClientRect();
+        const fromRect = wasFlying && prevRects ? prevRects[k] : baseRect;
+        const fromWidth = wasFlying && prevRects ? prevRects[k].width : baseRect.width;
+        const toWidth = itemMarkWidth(item, widths, hoveredItem);
+        item.classList.add('rail-dash-source');
+        // 飞行期间锁定该行横条宽度：悬停态中途变化不会让行内横条在落位前偷偷换档，
+        // 落位后再还原内联宽度，由 CSS 的 width 过渡平滑衔接
+        mark.style.width = toWidth + 'px';
+        anims.push(dash.animate([
+            flightKeyframe(fromRect, fromWidth, baseRect),
+            flightKeyframe(targetRect, toWidth, baseRect),
+        ], { duration: RAIL_FLIGHT_DURATION, easing: RAIL_EASE_FLIGHT, fill: 'both' }));
+    }
+
+    // 面板滑入/缩放（比横条慢一拍）+ 背景延迟淡入：
+    // 横条先飞出来，面板随后在横条身后显现，横条落位时面板才完全成形
+    anims.push(panel.animate([
+        { transform: 'translateY(-50%) translateX(10px) scale(.97)' },
+        { transform: 'translateY(-50%) translateX(0) scale(1)' },
+    ], { duration: RAIL_PANEL_DURATION, easing: RAIL_EASE_PANEL }));
+    anims.push(panel.animate([
+        { opacity: 0 },
+        { opacity: 1 },
+    ], { duration: RAIL_PANEL_FADE_DURATION, delay: RAIL_PANEL_FADE_DELAY, easing: 'ease-out', fill: 'both' }));
+
+    // 行文字在横条落位前后从右侧滑入
+    for (const item of items) {
+        if (!isItemVisibleInPanel(item, panelRect)) continue;
+        const text = item.querySelector('.msg-rail-item-text');
+        if (!text) continue;
+        anims.push(text.animate([
+            { opacity: 0, transform: 'translateX(10px)' },
+            { opacity: 1, transform: 'translateX(0)' },
+        ], { duration: RAIL_TEXT_DURATION, delay: RAIL_TEXT_DELAY, easing: 'ease-out', fill: 'both' }));
+    }
+
+    railState.animations = anims;
+    Promise.all(anims.map(a => a.finished.catch(() => null))).then(() => {
+        if (railState.token !== token || railState.direction !== 'open') return;
+        // 落位：同一帧内隐藏竖列横条、显示行内横条
+        els.msgRail.classList.add('is-open');
+        els.msgRail.classList.remove('is-flying');
+        clearSourceMarks();
+        cancelRailAnimations();
+        railState.flying = false;
+    });
+}
+
+function closeRail(immediate = false) {
+    if (!els.msgRail || !els.msgRailDashes || !els.msgRailList || !els.msgRailPanel) return;
+    if (!railState.open) return;
+    clearCloseTimer();
+
+    const dashes = Array.from(els.msgRailDashes.children);
+    const items = Array.from(els.msgRailList.children);
+    const panel = els.msgRailPanel;
+
+    railState.token++;
+    const token = railState.token;
+    const wasFlying = railState.flying;
+    const direction = railState.direction;
+    const prevRects = wasFlying ? dashes.map(d => d.getBoundingClientRect()) : null;
+    // 面板中当前可见行内横条的视觉位置：收起时竖列横条从这里飞回原位
+    const panelRect = panel.getBoundingClientRect();
+    const targetRects = items.map(item => {
+        if (!isItemVisibleInPanel(item, panelRect)) return null;
+        const mark = item.querySelector('.msg-rail-item-dash');
+        return mark ? mark.getBoundingClientRect() : null;
+    });
+
+    cancelRailAnimations();
+    clearSourceMarks();
+    els.msgRail.classList.remove('is-flying');
+    railState.open = false;
+    railState.direction = 'close';
+
+    const baseRects = dashes.map(d => d.getBoundingClientRect());
+
+    if (immediate) {
+        els.msgRail.classList.remove('is-open');
+        railState.flying = false;
+        return;
+    }
+
+    // 收起飞行期间面板保持可见、竖列横条显形
+    els.msgRail.classList.add('is-flying');
+    railState.flying = true;
+
+    if (prefersReducedMotion()) {
+        const anim = panel.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 100, easing: 'ease-in' });
+        railState.animations = [anim];
+        anim.finished.catch(() => {}).then(() => {
+            if (railState.token !== token) return;
+            clearSourceMarks();
+            cancelRailAnimations();
+            els.msgRail.classList.remove('is-open', 'is-flying');
+            railState.flying = false;
+        });
+        return;
+    }
+
+    const anims = [];
+    // 面板背景比飞回的横条先淡出，横条在面板消失后落回竖列
+    anims.push(panel.animate([
+        { transform: 'translateY(-50%) translateX(0) scale(1)' },
+        { transform: 'translateY(-50%) translateX(10px) scale(.97)' },
+    ], { duration: RAIL_CLOSE_DURATION, easing: RAIL_EASE_CLOSE, fill: 'both' }));
+    anims.push(panel.animate([
+        { opacity: 1 },
+        { opacity: 0 },
+    ], { duration: RAIL_CLOSE_FADE_DURATION, easing: 'ease-in', fill: 'both' }));
+
+    for (let k = 0; k < dashes.length; k++) {
+        const dash = dashes[k];
+        const baseRect = baseRects[k];
+        if (!baseRect) continue;
+        const index = Number(dash.dataset.index);
+        const item = Number.isFinite(index) ? items[index] : null;
+        const targetRect = item ? targetRects[index] : null;
+        if (item && targetRect) {
+            // 该行的行内横条由飞回的竖列横条代替
+            item.classList.add('rail-dash-source');
+            const fromPrev = wasFlying && direction === 'open' && prevRects;
+            const fromRect = fromPrev ? prevRects[k] : targetRect;
+            const fromWidth = fromPrev ? prevRects[k].width : targetRect.width;
+            anims.push(dash.animate([
+                flightKeyframe(fromRect, fromWidth, baseRect),
+                flightKeyframe(baseRect, baseRect.width, baseRect),
+            ], { duration: RAIL_CLOSE_DURATION, easing: RAIL_EASE_CLOSE, fill: 'both' }));
+        } else {
+            // 面板里没显示这一行：竖列横条直接淡入到原位
+            anims.push(dash.animate([
+                { opacity: 0 },
+                { opacity: 1 },
+            ], { duration: 140, easing: 'ease-out' }));
+        }
+    }
+
+    railState.animations = anims;
+    Promise.all(anims.map(a => a.finished.catch(() => null))).then(() => {
+        if (railState.token !== token || railState.direction !== 'close') return;
+        clearSourceMarks();
+        cancelRailAnimations();
+        els.msgRail.classList.remove('is-open', 'is-flying');
+        railState.flying = false;
+    });
+}
+
+function scheduleClose(delay = RAIL_CLOSE_DELAY) {
+    clearCloseTimer();
+    railState.closeTimer = setTimeout(() => {
+        railState.closeTimer = null;
+        if (!els.msgRail) return;
+        if (els.msgRail.matches(':hover')) return;
+        const active = document.activeElement;
+        if (active && els.msgRail.contains(active)) return;
+        closeRail();
+    }, delay);
+}
 
 export function userMessageNodes() {
     if (!els.chatScroll) return [];
@@ -31,6 +386,7 @@ export function userMessageSummary(node) {
 }
 
 export function renderRail() {
+    resetRailState();
     if (!els.msgRail || !els.msgRailDashes || !els.msgRailList) return;
     const nodes = userMessageNodes();
     if (!nodes.length) {
@@ -60,6 +416,7 @@ export function renderRail() {
         const index = Number(dash.dataset.index);
         if (!Number.isInteger(index) || index < 0) return;
         jumpToUserMessage(index);
+        if (event.detail > 0) dash.blur();
     };
 
     nodes.forEach((node, index) => {
@@ -79,6 +436,7 @@ export function renderRail() {
         item.addEventListener('click', event => {
             event.stopPropagation();
             jumpToUserMessage(index);
+            if (event.detail > 0) item.blur();
         });
         els.msgRailList.appendChild(item);
     });
@@ -114,6 +472,9 @@ export function updateRailMarkers() {
     const start = overflowing
         ? Math.max(0, Math.min(nodes.length - dashCount, active - Math.floor(dashCount / 2)))
         : 0;
+    // 端点渐变：只在该方向上还有被窗口折叠的消息时才出现（最新一端没有更多消息，不渐变）
+    const fadeTop = overflowing && start > 0;
+    const fadeBottom = overflowing && start + dashCount < nodes.length;
     const railH = els.msgRail.clientHeight || els.chatScroll.clientHeight;
     const center = railH / 2;
     // 整组横线的中点（奇数时正好落在中心的一根上）
@@ -134,6 +495,8 @@ export function updateRailMarkers() {
             dash.title = text.slice(0, 60);
         }
         dash.classList.toggle('active', index === active);
+        dash.classList.toggle('is-fade-top', fadeTop && k === 0);
+        dash.classList.toggle('is-fade-bottom', fadeBottom && k === dashCount - 1);
     }
     for (let i = 0; i < items.length; i++) {
         items[i].classList.toggle('active', i === active);
@@ -181,5 +544,35 @@ export function initMessageRail() {
         if (railResizeObserver) railResizeObserver.disconnect();
         railResizeObserver = new ResizeObserver(schedule);
         railResizeObserver.observe(els.chatScroll);
+    }
+    // 展开/收起交互只绑定一次
+    if (!els.msgRail.dataset.railBound) {
+        els.msgRail.dataset.railBound = '1';
+        els.msgRail.addEventListener('mouseenter', event => {
+            railState.pointer = { x: event.clientX, y: event.clientY };
+            clearCloseTimer();
+            openRail();
+        });
+        els.msgRail.addEventListener('mousemove', event => {
+            railState.pointer = { x: event.clientX, y: event.clientY };
+        }, { passive: true });
+        els.msgRail.addEventListener('mouseleave', () => {
+            railState.pointer = null;
+            scheduleClose();
+        });
+        els.msgRail.addEventListener('focusin', () => {
+            clearCloseTimer();
+            openRail();
+        });
+        els.msgRail.addEventListener('focusout', event => {
+            if (event.relatedTarget && els.msgRail.contains(event.relatedTarget)) return;
+            scheduleClose(0);
+        });
+        els.msgRail.addEventListener('keydown', event => {
+            if (event.key !== 'Escape' || !railState.open) return;
+            closeRail(true);
+            const active = document.activeElement;
+            if (active && els.msgRail.contains(active)) active.blur();
+        });
     }
 }

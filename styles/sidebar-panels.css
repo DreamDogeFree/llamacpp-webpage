@@ -38,6 +38,7 @@
   border-left: 1px solid var(--w-09);
 }
 .ftree-folder { color: var(--text-3); cursor: pointer; }
+.ftree-file { cursor: pointer; }
 /* 行级键盘焦点（div[role=button] 的会话行/文件夹行与 button 文件行统一） */
 .ftree-row:focus-visible,
 .conv-item:focus-visible,
@@ -53,6 +54,20 @@
 }
 .ftree-chevron svg { width: 12px; height: 12px; transition: transform .16s ease; }
 .ftree-row.expanded .ftree-chevron svg { transform: rotate(90deg); }
+/* 文件行在折叠箭头槽位里的三点按钮：悬停整行才浮现，占位固定避免图标跳动 */
+.ftree-more {
+  width: 14px; height: 14px; padding: 0; margin: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; border-radius: 4px; background: transparent; font: inherit; cursor: pointer;
+  color: var(--muted-2); opacity: 0; pointer-events: none;
+  transition: opacity .14s ease, background .14s ease, color .14s ease;
+}
+.ftree-more svg { width: 12px; height: 12px; }
+.ftree-file:hover .ftree-more, .ftree-file:focus-within .ftree-more {
+  opacity: 1; pointer-events: auto;
+}
+.ftree-more:hover { background: var(--w-12); color: var(--text-1); }
+.ftree-more:focus-visible { opacity: 1; pointer-events: auto; outline: 2px solid var(--accent-2, #8b9cf5); outline-offset: 1px; }
 .ftree-icon {
   width: 16px; height: 16px; flex: 0 0 16px;
   display: inline-flex; align-items: center; justify-content: center;
@@ -67,6 +82,36 @@
 .ftree-folder .ftree-icon svg { width: 17px; height: 17px; color: var(--accent-1); }
 .ftree-file .ftree-icon svg { color: var(--muted-2); }
 .ftree-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 名称无缝循环跑马灯：悬停时用 ::after 复制一份文字，整体左移 50%（一份文字+间距），
+   末尾滚完时开头紧接在末尾之后，循环衔接无跳变；编辑态停用 */
+.name-scroll { display: inline-block; vertical-align: bottom; white-space: nowrap; }
+.conv-item:hover .conv-title.truncated,
+.folder-item:hover .folder-name.truncated { text-overflow: clip; }
+.conv-item:hover .conv-title.truncated .name-scroll,
+.folder-item:hover .folder-name.truncated .name-scroll {
+    padding-right: 2em;
+    animation: name-marquee var(--marquee-duration, 8s) linear infinite;
+}
+.conv-item:hover .conv-title.truncated .name-scroll::after,
+.folder-item:hover .folder-name.truncated .name-scroll::after {
+    content: attr(data-name);
+    display: inline-block;
+    padding-left: 2em;
+    white-space: nowrap;
+}
+@keyframes name-marquee {
+    from { transform: translateX(0); }
+    to { transform: translateX(-50%); }
+}
+/* 原地重命名：直接在名字元素上编辑，暂停跑马灯并给出可编辑视觉反馈 */
+.conv-title.renaming, .folder-name.renaming {
+    overflow: visible; text-overflow: clip; white-space: nowrap;
+}
+.conv-title.renaming .name-scroll, .folder-name.renaming .name-scroll {
+    animation: none; cursor: text; outline: none;
+    background: var(--input-bg); border: 1px solid var(--accent-2, #8b9cf5);
+    border-radius: 4px; padding: 1px 4px; margin: -1px 0;
+}
 .ftree-meta { margin-left: auto; flex-shrink: 0; font-size: 10.5px; color: var(--muted-3); padding-left: 6px; }
 .ftree-placeholder {
   width: 244px; flex: 0 0 auto; box-sizing: border-box;
@@ -601,6 +646,67 @@
   font-size: 10.5px; color: var(--muted-3);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* 生成速度：Windows 任务管理器风格实时曲线 */
+.perf-tm-card {
+  margin-bottom: 8px;
+  gap: 6px;
+}
+.perf-tm-card .perf-dot {
+  background: linear-gradient(135deg, #1d4ed8 0%, #14b8a6 50%, #f97316 100%);
+  box-shadow: 0 0 8px rgba(20, 184, 166, .55);
+}
+.perf-tm-range {
+  display: flex; gap: 2px; flex-shrink: 0;
+  padding: 1px; border-radius: 6px;
+  background: var(--w-08);
+}
+.perf-tm-range-btn {
+  border: 0; background: transparent; cursor: pointer;
+  padding: 2px 6px; border-radius: 5px;
+  font-size: 10px; line-height: 1.4; color: var(--muted-2);
+  transition: background .15s ease, color .15s ease;
+}
+.perf-tm-range-btn:hover { color: var(--text-1); }
+.perf-tm-range-btn.active {
+  background: color-mix(in srgb, #4cc2ff 24%, transparent);
+  color: var(--text-1); font-weight: 600;
+}
+.perf-tm-chart-wrap {
+  position: relative;
+  height: 152px;
+  border: 1px solid var(--w-09);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--k-12, #0b0e14) 72%, transparent);
+  overflow: hidden;
+}
+.perf-tm-canvas {
+  display: block; width: 100%; height: 100%;
+}
+.perf-tm-tooltip {
+  position: absolute; top: 6px; pointer-events: none;
+  padding: 4px 7px; border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px; line-height: 1.45; white-space: nowrap;
+  color: var(--text-1);
+  background: color-mix(in srgb, var(--input-bg, #1b1e22) 92%, transparent);
+  border: 1px solid color-mix(in srgb, #4cc2ff 45%, var(--w-09));
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .35);
+  z-index: 2;
+}
+.perf-tm-stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px; padding-top: 2px;
+}
+.perf-tm-stat {
+  display: flex; flex-direction: column; gap: 1px; min-width: 0;
+}
+.perf-tm-stat-label { font-size: 10px; color: var(--muted-3); }
+.perf-tm-stat-val {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px; font-weight: 700; color: var(--text-1);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
 .perf-extras {
   margin-top: 8px; padding-top: 0;
   display: flex; flex-direction: column; gap: 8px;
@@ -614,52 +720,94 @@
   color: var(--text-2); font-weight: 600;
 }
 .perf-ctx-body { display: flex; align-items: center; gap: 12px; padding: 4px 0 2px; }
+/* 外圈立体玻璃管（SVG 由 perf.js 绘制）+ 内孔液体玻璃球 */
 .perf-ctx-ring {
   position: relative;
-  width: 84px; height: 84px; flex: none; border-radius: 50%;
-  display: flex; align-items: center; justify-content: center;
-  background: var(--w-08);
-  /* 外投影 + 主色柔光 + 外沿高光/暗边：悬浮的立体光环底座 */
-  box-shadow:
-    0 6px 16px rgba(0, 0, 0, .45),
-    0 0 22px color-mix(in srgb, var(--ctx-glow, #4f7cff) 28%, transparent),
-    inset 0 1px 1px rgba(255, 255, 255, .38),
-    inset 0 -2px 3px rgba(0, 0, 0, .4);
+  width: 96px; height: 96px; flex: none;
 }
-/* 斜向镜面高光层：只显示在环带上（内孔压在其上方），给彩色弧段加光泽厚度 */
-.perf-ctx-ring::before {
-  content: ''; position: absolute; inset: 0; border-radius: 50%;
-  pointer-events: none; z-index: 0;
-  background: linear-gradient(135deg,
-    rgba(255, 255, 255, .46) 0%, rgba(255, 255, 255, .14) 26%,
-    rgba(255, 255, 255, 0) 46%, rgba(0, 0, 0, .22) 78%, rgba(0, 0, 0, .38) 100%);
+.perf-ctx-tube-svg {
+  width: 100%; height: 100%; display: block; overflow: visible;
 }
 .perf-ctx-ring-hole {
-  position: relative; z-index: 1;
-  width: 58px; height: 58px; border-radius: 50%;
-  /* 中心底色：随主导色 --ctx-glow 染上淡色珠光，径向晕开，外圈一圈细刻度线；兼容明/暗主题 */
-  background-color: var(--input-bg, #1B1E22);
+  position: absolute; left: 50%; top: 50%; z-index: 2;
+  width: 58px; height: 58px; transform: translate(-50%, -50%);
+  border-radius: 50%; overflow: hidden;
+  background-color: #283244;
   background-image:
-    radial-gradient(circle, transparent 20px, var(--w-08) 21px, transparent 22px),
-    radial-gradient(circle at 50% 34%,
-      color-mix(in srgb, var(--ctx-glow, #4f7cff) 22%, var(--input-bg, #1B1E22)) 0%,
-      color-mix(in srgb, var(--ctx-glow, #4f7cff) 10%, var(--input-bg, #1B1E22)) 58%,
-      var(--input-bg, #1B1E22) 100%);
+    radial-gradient(circle, transparent 20px, rgba(255, 255, 255, .14) 21px, transparent 22px),
+    radial-gradient(circle at 50% 30%, #3a4760 0%, #2b3649 58%, #202a38 100%);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
-  /* 内孔内凹阴影 + 下沿细高光：做出内孔下沉的真实内倒角 */
+}
+/* 凹井内凹阴影盖在液体之上，使液体像装在凹井里 */
+.perf-ctx-ring-hole::after {
+  content: ''; position: absolute; inset: 0; border-radius: 50%;
   box-shadow:
     inset 0 3px 6px rgba(0, 0, 0, .6),
     inset 0 1px 2px rgba(0, 0, 0, .75),
     0 0 0 1px rgba(0, 0, 0, .3),
     0 1px 0 rgba(255, 255, 255, .12);
+  pointer-events: none; z-index: 3;
+}
+/* 内孔液体背景：半透明、可从下往上升降 */
+.ctx-liquid {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  height: 0%; z-index: 1; pointer-events: none;
+  transition: height .55s cubic-bezier(.22, .8, .24, 1), opacity .3s;
+}
+.ctx-wave {
+  position: absolute; left: 0;
+  bottom: calc(100% - 7px);
+  width: 200%; height: 12px;
+}
+.ctx-wave.w1 { animation: ctxLiquidWave 4.6s linear infinite; }
+.ctx-wave.w2 {
+  bottom: calc(100% - 8px);
+  animation: ctxLiquidWave 7.3s linear infinite reverse;
+  opacity: .55;
+}
+@keyframes ctxLiquidWave {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
 }
 .perf-ctx-ring-value {
+  position: relative; z-index: 4;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 14px; font-weight: 700; color: var(--text-1);
   text-align: center; line-height: 1.1;
-  text-shadow: 0 0 10px color-mix(in srgb, var(--ctx-glow, #4f7cff) 38%, transparent);
+  text-shadow: 0 1px 3px rgba(0,0,0,.75), 0 0 6px rgba(0,0,0,.5);
 }
-.perf-ctx-ring-cap { font-size: 9.5px; color: var(--muted-3); line-height: 1; }
+.perf-ctx-ring-cap {
+  position: relative; z-index: 4;
+  font-size: 9.5px; color: #EEF2F8; line-height: 1;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .78), 0 0 5px rgba(0, 0, 0, .55);
+}
+
+/* 浅底主题（由 perf.js 按 --text-1 亮度判定加 .is-light）专属光影与配色 */
+.perf-ctx-card.is-light .perf-ctx-ring-hole {
+  background-color: #cddaea;
+  background-image:
+    radial-gradient(circle, transparent 20px, rgba(40, 70, 110, .12) 21px, transparent 22px),
+    radial-gradient(circle at 50% 28%, #e4edf9 0%, #cddaea 56%, #b3c7e0 100%);
+}
+.perf-ctx-card.is-light .perf-ctx-ring-hole::after {
+  box-shadow:
+    inset 0 3px 6px rgba(45, 70, 105, .26),
+    inset 0 1px 2px rgba(45, 70, 105, .22),
+    inset 0 -2px 3px rgba(255, 255, 255, .75),
+    0 0 0 1px rgba(60, 90, 130, .18);
+}
+.perf-ctx-card.is-light .perf-ctx-ring-value,
+.perf-ctx-card.is-light .perf-ctx-ring-cap { transition: color .3s ease, text-shadow .3s ease; }
+.perf-ctx-card.is-light .perf-ctx-ring-value { color: #182234; text-shadow: 0 1px 1px rgba(255,255,255,.7); }
+.perf-ctx-card.is-light .perf-ctx-ring-cap { color: #3B4B63; text-shadow: none; }
+.perf-ctx-card.is-light .perf-ctx-ring-hole.val-on-liquid .perf-ctx-ring-value,
+.perf-ctx-card.is-light .perf-ctx-ring-hole.cap-on-liquid .perf-ctx-ring-cap {
+  color: #FFFFFF;
+  text-shadow: 0 1px 3px rgba(20, 10, 10, .48), 0 0 5px rgba(0,0,0,.2);
+}
+.perf-ctx-card.is-light .perf-ctx-ring-hole.cap-on-liquid .perf-ctx-ring-cap {
+  text-shadow: 0 1px 2px rgba(20, 10, 10, .45);
+}
 .perf-ctx-info { display: flex; flex-direction: column; gap: 3px; padding: 6px 2px 2px; }
 .perf-ctx-legend { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
 .perf-ctx-legend-row {
@@ -873,6 +1021,16 @@
 .rich-text a {
   color: var(--accent-1); text-decoration: underline; text-underline-offset: 2px;
 }
+/* 链接形式的本地文件引用（含被 linkify 误判成域名的 soccer25.py 这类文件名）：与行内代码文件链接同一套观感 */
+.rich-text a.md-file-link {
+  cursor: pointer; color: var(--accent-2, #c7d2fe);
+  text-decoration: none;
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent-2, #c7d2fe) 55%, transparent);
+}
+.rich-text a.md-file-link:hover {
+  background: var(--w-12); color: var(--text-1);
+  border-bottom-style: solid;
+}
 .rich-text code { font-family: var(--font-code); font-size: .92em; }
 .rich-text :not(pre) > code {
   padding: 1px 5px; border-radius: 5px; background: var(--w-10);
@@ -952,8 +1110,11 @@
   display: flex; align-items: center; gap: 8px;
 }
 .folder-item .folder-count { font-size: 11px; color: var(--muted-3); flex-shrink: 0; }
-.folder-item .folder-chevron { width: 14px; height: 14px; flex-shrink: 0; color: var(--muted-3); transition: transform .18s ease; }
-.folder-item.expanded .folder-chevron { transform: rotate(90deg); }
+.folder-item .folder-chevron { width: 14px; height: 14px; flex-shrink: 0; color: var(--muted-3); }
+/* 分组文件夹两态图标：闭合显示 closed，展开显示 open */
+.folder-item .folder-icon-open { display: none; }
+.folder-item.expanded .folder-icon-closed { display: none; }
+.folder-item.expanded .folder-icon-open { display: inline-flex; }
 /* 会话项缩进并加引导线，与文件夹形成层级 */
 .workspace-tree .conv-item {
   position: relative;
@@ -981,6 +1142,8 @@
 .conv-item.generating .conv-title { color: var(--text-1); }
 @media (prefers-reduced-motion: reduce) {
   .conv-gen-dot { animation: none; }
+  .conv-item:hover .conv-title.truncated .name-scroll,
+  .folder-item:hover .folder-name.truncated .name-scroll { animation: none; }
 }
 .conv-item.dragging { opacity: .45; }
 .more-conversations {

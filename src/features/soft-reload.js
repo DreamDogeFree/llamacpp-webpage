@@ -14,7 +14,7 @@ import { anyGenerating } from '../core/store.js';
 
 let toastTimer = 0;
 
-function showToast(text) {
+export function showToast(text) {
     let toast = document.getElementById('soft-reload-toast');
     if (!toast) {
         toast = document.createElement('div');

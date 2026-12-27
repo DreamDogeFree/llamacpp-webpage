@@ -76,6 +76,13 @@ export const perfState = {
     context: null,
     // 上下文窗口占用率（来自 /slots 的 n_prompt_tokens / n_ctx）
     windowRatio: null,
+    // 任务管理器风格生成速度曲线
+    tmWindowSec: (() => {
+        const saved = Number(localStorage.getItem('llama-frontend-perf-tm-window'));
+        return [30, 60, 120].includes(saved) ? saved : 60;
+    })(),
+    tmScaleMax: 40,
+    lastDecodeTps: null,
 };
 
 // 从聊天响应末帧的 timings 捕获预填充耗时，写入状态并即时刷新对应卡片。
@@ -97,6 +104,16 @@ export function perfCaptureTimings(timings) {
         perfState.turnDecodeMs = Number.isFinite(decodeMs) ? decodeMs : null;
         perfState.turnTimeAt = Date.now();
         changed = true;
+    }
+    // 上轮纯解码平均速度：优先 timings.predicted_per_second（llama.cpp 原生），否则用 predicted_n / predicted_ms 折算
+    const perSec = Number(timings.predicted_per_second);
+    const predN = Number(timings.predicted_n);
+    if (Number.isFinite(perSec) && perSec >= 0) {
+        perfState.lastDecodeTps = perSec;
+        renderTmLastSpeed();
+    } else if (Number.isFinite(predN) && Number.isFinite(decodeMs) && decodeMs > 0) {
+        perfState.lastDecodeTps = predN / (decodeMs / 1000);
+        renderTmLastSpeed();
     }
     if (changed) renderPerfExtras();
 }
@@ -283,12 +300,391 @@ export function renderPerfIdle(text) {
     setPerfStatus('', text);
 }
 
+/* ===== 生成速度：Windows 任务管理器风格实时曲线 =====
+ * 数据来源与「生成速度」卡片一致（/api/perf/metrics 的 tps 序列），额外在客户端保留最近 300s 点，
+ * 使 2 分钟窗口也能完整回看；X 轴按真实时间戳映射并每 250ms 重绘，曲线平滑从右向左滚动。
+ */
+const TM_COLOR_RGB = '76, 194, 255';
+// 速度色带（按曲线在纵轴上的相对高度 0~1 取色）：深蓝 → 浅蓝 → 蓝绿 → 绿 → 黄绿 → 黄 → 橙
+const TM_STOPS = [
+    { r: 0.00, hex: '#1d4ed8', rgb: [29, 78, 216] },   // 深蓝
+    { r: 0.15, hex: '#38bdf8', rgb: [56, 189, 248] },  // 浅蓝
+    { r: 0.32, hex: '#14b8a6', rgb: [20, 184, 166] },  // 蓝绿
+    { r: 0.48, hex: '#22c55e', rgb: [34, 197, 94] },   // 绿
+    { r: 0.62, hex: '#a3e635', rgb: [163, 230, 53] },  // 黄绿
+    { r: 0.76, hex: '#facc15', rgb: [250, 204, 21] },  // 黄
+    { r: 0.88, hex: '#f97316', rgb: [249, 115, 22] },  // 橙
+    { r: 1.00, hex: '#ea580c', rgb: [234, 88, 12] }    // 深橙（顶部封顶色）
+];
+const TM_KEEP_SEC = 600; // 客户端保留最近 10 分钟速度采样，切走几分钟回来仍能看满 2 分钟窗口
+
+// 按相对高度插值出该点的颜色（用于右端亮点、孤立点与悬停高亮点）
+function tmColorAtRatio(ratio) {
+    const r = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+    for (let i = 1; i < TM_STOPS.length; i++) {
+        const a = TM_STOPS[i - 1];
+        const b = TM_STOPS[i];
+        if (r <= b.r) {
+            const k = (r - a.r) / (b.r - a.r || 1);
+            const ch = a.rgb.map((v, idx) => Math.round(v + (b.rgb[idx] - v) * k));
+            return `rgb(${ch[0]}, ${ch[1]}, ${ch[2]})`;
+        }
+    }
+    const last = TM_STOPS[TM_STOPS.length - 1].rgb;
+    return `rgb(${last[0]}, ${last[1]}, ${last[2]})`;
+}
+
+function tmLineGradient(ctx, top, bottom) {
+    const grad = ctx.createLinearGradient(0, bottom, 0, top);
+    for (const s of TM_STOPS) grad.addColorStop(s.r, s.hex);
+    return grad;
+}
+
+function tmAreaGradient(ctx, top, bottom) {
+    const grad = ctx.createLinearGradient(0, bottom, 0, top);
+    for (const s of TM_STOPS) {
+        const alpha = (0.05 + s.r * 0.22).toFixed(3);
+        grad.addColorStop(s.r, `rgba(${s.rgb[0]}, ${s.rgb[1]}, ${s.rgb[2]}, ${alpha})`);
+    }
+    return grad;
+}
+const tmPoints = new Map(); // key: Math.round(t * 1000) -> { t, v }
+let tmTimer = null;
+let tmHoverT = null;
+let tmLastLayout = null;    // { left, right, top, bottom, width, tStart, win, yMax } 供悬停命中换算
+
+function renderTmLastSpeed() {
+    const el = $('perf-tm-last');
+    if (el) el.textContent = Number.isFinite(perfState.lastDecodeTps) ? perfState.lastDecodeTps.toFixed(1) : '—';
+}
+
+// 清空曲线客户端采样缓存（例如需要重置曲线或测试确定性场景时）
+export function resetPerfTmSamples() {
+    tmPoints.clear();
+    tmHoverT = null;
+    drawPerfTmChart();
+}
+
+function tmNiceCeil(value) {
+    if (!(value > 0)) return 20;
+    const pow = Math.pow(10, Math.floor(Math.log10(value)));
+    const n = value / pow;
+    const steps = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+    const mult = steps.find(s => n <= s + 1e-9) || 10;
+    return mult * pow;
+}
+
+function tmCssVar(name, fallback) {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+}
+
+function recordPerfTmPoints(data) {
+    if (!Array.isArray(data)) return;
+    for (const p of data) {
+        if (!p || typeof p.t !== 'number' || typeof p.tps !== 'number') continue;
+        const v = Number.isFinite(p.tps) ? Math.max(0, p.tps) : 0;
+        tmPoints.set(Math.round(p.t * 1000), { t: p.t, v });
+    }
+    const cutoff = Date.now() / 1000 - TM_KEEP_SEC;
+    for (const [key, p] of tmPoints) {
+        if (p.t < cutoff) tmPoints.delete(key);
+    }
+}
+
+function tmWindowStats(nowSec) {
+    const win = perfState.tmWindowSec;
+    const pts = [];
+    for (const p of tmPoints.values()) {
+        if (p.t >= nowSec - win && p.t <= nowSec + 1) pts.push(p);
+    }
+    if (!pts.length) return { cur: null, avg: null, peak: null };
+    pts.sort((a, b) => a.t - b.t);
+    let sum = 0;
+    let peak = 0;
+    for (const p of pts) { sum += p.v; if (p.v > peak) peak = p.v; }
+    return { cur: pts[pts.length - 1].v, avg: sum / pts.length, peak };
+}
+
+export function drawPerfTmChart() {
+    const canvas = $('perf-tm-canvas');
+    const wrap = $('perf-tm-chart-wrap');
+    if (!canvas || !wrap || !wrap.clientWidth) return;
+
+    const cssW = wrap.clientWidth;
+    const cssH = wrap.clientHeight || 152;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const pxW = Math.round(cssW * dpr);
+    const pxH = Math.round(cssH * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+        canvas.width = pxW;
+        canvas.height = pxH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const left = 38;
+    const right = cssW - 8;
+    const top = 12;
+    const bottom = cssH - 22;
+    const plotW = Math.max(10, right - left);
+    const plotH = Math.max(10, bottom - top);
+
+    const nowSec = Date.now() / 1000;
+    const win = perfState.tmWindowSec;
+    const tStart = nowSec - win;
+
+    // 窗口内采样点严格取 [tStart, nowSec]；若左边界 tStart 落在两个采样点之间，
+    // 线性插值出唯一一个恰好位于 tStart 的锚点，避免多个窗外点被压到同一 x 上叠成竖条
+    const allSorted = Array.from(tmPoints.values()).sort((a, b) => a.t - b.t);
+    const pts = [];
+    for (const p of allSorted) {
+        if (p.t >= tStart && p.t <= nowSec) pts.push({ t: p.t, v: p.v });
+    }
+    if (allSorted.length) {
+        const firstInside = allSorted.find(p => p.t >= tStart);
+        if (firstInside && firstInside.t > tStart) {
+            let prev = null;
+            for (let i = allSorted.length - 1; i >= 0; i--) {
+                if (allSorted[i].t < tStart) { prev = allSorted[i]; break; }
+            }
+            if (prev) {
+                const k = (tStart - prev.t) / (firstInside.t - prev.t || 1);
+                pts.unshift({ t: tStart, v: prev.v + (firstInside.v - prev.v) * k });
+            }
+        }
+    }
+
+    const stats = tmWindowStats(nowSec);
+    const curEl = $('perf-tm-cur');
+    const avgEl = $('perf-tm-avg');
+    const peakEl = $('perf-tm-peak');
+    if (curEl) curEl.textContent = stats.cur != null ? stats.cur.toFixed(1) : '—';
+    if (avgEl) avgEl.textContent = stats.avg != null ? stats.avg.toFixed(1) : '—';
+    if (peakEl) peakEl.textContent = stats.peak != null ? stats.peak.toFixed(1) : '—';
+    renderTmLastSpeed();
+
+    // 自动纵轴上限：峰值留 10% 余量取整，上限只升快降慢（滞回），避免数字跳动导致曲线上下抖
+    const needMax = tmNiceCeil(Math.max(20, (stats.peak || 0) * 1.1));
+    if (needMax > perfState.tmScaleMax || needMax < perfState.tmScaleMax * 0.5) {
+        perfState.tmScaleMax = needMax;
+    }
+    const yMax = perfState.tmScaleMax;
+
+    // 网格与刻度（任务管理器：5 条水平线 + 6 列垂直分隔）
+    const gridColor = tmCssVar('--w-12', tmCssVar('--w-09', 'rgba(128,128,128,.22)'));
+    const textColor = tmCssVar('--muted-3', '#8b93a5');
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = gridColor;
+    ctx.font = '9.5px ui-monospace, SFMono-Regular, Consolas, monospace';
+
+    for (let i = 0; i <= 4; i++) {
+        const y = Math.round(top + (plotH * i) / 4) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(left, y);
+        ctx.lineTo(right, y);
+        ctx.stroke();
+
+        // 与任务管理器一致：数值标签放在对应网格线正上方，不压线也不出界
+        const val = yMax * (1 - i / 4);
+        ctx.fillStyle = textColor;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(Number.isInteger(val) ? String(val) : val.toFixed(1), left - 5, y - 2);
+    }
+
+    ctx.textBaseline = 'top';
+    const xLabels = win === 30
+        ? ['-30s', '-25s', '-20s', '-15s', '-10s', '-5s', '现在']
+        : (win === 60 ? ['-60s', '-50s', '-40s', '-30s', '-20s', '-10s', '现在'] : ['-2分', '-100s', '-80s', '-60s', '-40s', '-20s', '现在']);
+    const labelStride = plotW < 240 ? 2 : 1;
+    for (let i = 0; i <= 6; i++) {
+        const x = Math.round(left + (plotW * i) / 6) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, top);
+        ctx.lineTo(x, bottom);
+        ctx.stroke();
+        if (i !== 0 && i !== 6 && i % labelStride !== 0) continue;
+        ctx.fillStyle = textColor;
+        if (i === 0) {
+            ctx.textAlign = 'left';
+            ctx.fillText(xLabels[i], left, bottom + 5);
+        } else if (i === 6) {
+            ctx.textAlign = 'right';
+            ctx.fillText(xLabels[i], right, bottom + 5);
+        } else {
+            ctx.textAlign = 'center';
+            ctx.fillText(xLabels[i], x, bottom + 5);
+        }
+    }
+
+    if (!pts.length) {
+        ctx.fillStyle = textColor;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '11px sans-serif';
+        ctx.fillText('正在采集生成速度…', left + plotW / 2, top + plotH / 2);
+        tmLastLayout = { left, right, top, bottom, plotW, plotH, tStart, win, yMax, pts: [] };
+        return;
+    }
+
+    const toX = t => left + ((t - tStart) / win) * plotW;
+    const toY = v => bottom - (Math.min(yMax, Math.max(0, v)) / yMax) * plotH;
+
+    // 曲线、面积与发光裁剪在图框内，防止边缘笔触溢出到刻度标签上
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top - 12, plotW, plotH + 12);
+    ctx.clip();
+
+    // 任务管理器式闭合面积 + 空闲不画贴底蓝线 + 采样间断桥接：
+    // 1) 不按时间空档拆成孤岛——切标签/切软件产生的采样空档用桥接线跨过，面积向下闭合到横轴，不出现垂直断层；
+    // 2) 非零点之间、非零点与相邻零点之间连线，但相邻两个零点之间不连线（空闲段依然干净）。
+    const segments = pts.some(p => p.v > 0) ? [pts] : [];
+
+    const fillGrad = tmAreaGradient(ctx, top, bottom);
+    for (const s of segments) {
+        if (s.length < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(toX(s[0].t), bottom);
+        for (const p of s) ctx.lineTo(toX(p.t), toY(p.v));
+        ctx.lineTo(toX(s[s.length - 1].t), bottom);
+        ctx.closePath();
+        ctx.fillStyle = fillGrad;
+        ctx.fill();
+    }
+
+    ctx.strokeStyle = tmLineGradient(ctx, top, bottom);
+    ctx.lineWidth = 2.2;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.35)';
+    ctx.shadowBlur = 5;
+    ctx.beginPath();
+    for (const s of segments) {
+        if (s.length === 1) {
+            const x = toX(s[0].t), y = toY(s[0].v);
+            ctx.moveTo(x, y);
+            ctx.lineTo(x + 0.01, y);
+            continue;
+        }
+        for (let i = 0; i < s.length - 1; i++) {
+            const a = s[i], b = s[i + 1];
+            if (a.v <= 0 && b.v <= 0) continue; // 零点与零点之间不画贴底蓝线
+            ctx.moveTo(toX(a.t), toY(a.v));
+            ctx.lineTo(toX(b.t), toY(b.v));
+        }
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // 右端最新亮点：仅当前仍在非零生成时显示，颜色与当前速度高度一致
+    const last = pts[pts.length - 1];
+    if (last.t >= tStart && last.v > 0) {
+        const dotColor = tmColorAtRatio(last.v / yMax);
+        ctx.beginPath();
+        ctx.arc(toX(last.t), toY(last.v), 3, 0, Math.PI * 2);
+        ctx.fillStyle = dotColor;
+        ctx.shadowColor = dotColor;
+        ctx.shadowBlur = 8;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+    }
+
+    ctx.restore();
+
+    // 悬停十字准星
+    tmLastLayout = { left, right, top, bottom, plotW, plotH, tStart, win, yMax, pts };
+    const tip = $('perf-tm-tooltip');
+    if (tmHoverT != null && tmHoverT >= tStart && tmHoverT <= nowSec) {
+        let nearest = pts[0];
+        let best = Math.abs(pts[0].t - tmHoverT);
+        for (const p of pts) {
+            const d = Math.abs(p.t - tmHoverT);
+            if (d < best) { best = d; nearest = p; }
+        }
+        const hx = toX(nearest.t);
+        const hy = toY(nearest.v);
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = `rgba(${TM_COLOR_RGB}, 0.6)`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(hx) + 0.5, top);
+        ctx.lineTo(Math.round(hx) + 0.5, bottom);
+        ctx.stroke();
+        ctx.restore();
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = tmColorAtRatio(nearest.v / yMax);
+        ctx.fill();
+        if (tip) {
+            const ago = Math.max(0, nowSec - nearest.t);
+            tip.textContent = (ago < 0.6 ? '刚刚' : '-' + ago.toFixed(1) + 's') + ' · ' + nearest.v.toFixed(1) + ' tok/s';
+            tip.classList.remove('hidden');
+            const wrapW = wrap.clientWidth;
+            const tipLeft = hx + 12 + 150 > wrapW ? hx - 158 : hx + 12;
+            tip.style.left = Math.max(4, tipLeft) + 'px';
+        }
+    } else if (tip) {
+        tip.classList.add('hidden');
+    }
+}
+
+function initPerfTaskManagerCard() {
+    const wrap = $('perf-tm-chart-wrap');
+    const canvas = $('perf-tm-canvas');
+    const btns = Array.from(document.querySelectorAll('.perf-tm-range-btn'));
+
+    const syncBtns = () => {
+        for (const b of btns) b.classList.toggle('active', Number(b.dataset.tmWindow) === perfState.tmWindowSec);
+    };
+    syncBtns();
+    for (const b of btns) {
+        b.addEventListener('click', () => {
+            const w = Number(b.dataset.tmWindow);
+            if (![30, 60, 120].includes(w)) return;
+            perfState.tmWindowSec = w;
+            try { localStorage.setItem('llama-frontend-perf-tm-window', String(w)); } catch { }
+            syncBtns();
+            drawPerfTmChart();
+        });
+    }
+
+    if (wrap && canvas) {
+        canvas.addEventListener('mousemove', e => {
+            if (!tmLastLayout) return;
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            if (x < tmLastLayout.left || x > tmLastLayout.right) { tmHoverT = null; drawPerfTmChart(); return; }
+            tmHoverT = tmLastLayout.tStart + ((x - tmLastLayout.left) / tmLastLayout.plotW) * tmLastLayout.win;
+            drawPerfTmChart();
+        });
+        canvas.addEventListener('mouseleave', () => {
+            tmHoverT = null;
+            drawPerfTmChart();
+        });
+        if (typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(() => drawPerfTmChart());
+            ro.observe(wrap);
+        }
+    }
+    document.addEventListener('llama-theme-change', () => drawPerfTmChart());
+    renderTmLastSpeed();
+    drawPerfTmChart();
+}
+
 export function renderPerfData(data) {
     const latest = Array.isArray(data) && data.length ? data[data.length - 1] : null;
     if (!latest || typeof latest !== 'object') {
         renderPerfIdle('等待采集数据…');
+        drawPerfTmChart();
         return;
     }
+    recordPerfTmPoints(data);
+    drawPerfTmChart();
 
     perfState.latest = latest;
     setPerfStatus('ok', '采集中');
@@ -443,6 +839,103 @@ export async function fetchPerfContext(runId = perfState.runId) {
     renderPerfExtras();
 }
 
+/* ===== 上下文用量：立体玻璃圆环（外圈）+ 半透明液体玻璃球（内孔） =====
+ * 外圈：SVG 圆管——8 类构成色填充「占窗口」弧段，叠圆柱高光脊线与管壁镜面反光；弧长 = 占窗口 %。
+ * 内孔：蓝灰磨砂玻璃底（浅底主题自动换冰蓝），液体从下往上填充、高度 = 占窗口 %，凹井内阴影盖在液体上。
+ * 浅/深主题不按固定主题名写死：读取 --text-1 亮度判断，挂到卡片 .is-light 上。
+ */
+const CTX_RING_R = 39.5;
+const CTX_RING_CIRC = 2 * Math.PI * CTX_RING_R;
+const CTX_TUBE_W = 15.5;
+const CTX_SEG_W = 13.2;
+const CTX_LIQUID_STOPS = [
+    { p: 0,   rgb: [36, 226, 112] },
+    { p: 20,  rgb: [74, 242, 98] },
+    { p: 50,  rgb: [246, 186, 26] },
+    { p: 78,  rgb: [255, 122, 18] },
+    { p: 100, rgb: [234, 30, 22] }
+];
+
+function ctxMix(a, b, t) { return a.map((v, i) => Math.round(v + (b[i] - v) * t)); }
+function ctxHexToRgb(h) { const n = parseInt(String(h).slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+function ctxRgbStr(c) { return 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')'; }
+function ctxRgba(c, a) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')'; }
+
+function ctxLiquidRgb(pct) {
+    const p = Math.min(100, Math.max(0, pct));
+    for (let i = 1; i < CTX_LIQUID_STOPS.length; i++) {
+        const a = CTX_LIQUID_STOPS[i - 1], b = CTX_LIQUID_STOPS[i];
+        if (p <= b.p) return ctxMix(a.rgb, b.rgb, (p - a.p) / (b.p - a.p));
+    }
+    return CTX_LIQUID_STOPS[CTX_LIQUID_STOPS.length - 1].rgb;
+}
+
+function ctxIsLightTheme() {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--text-1').trim();
+    const m = /^#([0-9a-f]{6})$/i.exec(raw) || /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/.exec(raw);
+    if (!m) return false;
+    const rgb = m[1].length === 6 ? [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16)) : [Number(m[1]), Number(m[2]), Number(m[3])];
+    return (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) < 140;
+}
+
+function ctxArcPath(cx, cy, r, a0, a1) {
+    const rad = d => (d - 90) * Math.PI / 180;
+    const x0 = cx + r * Math.cos(rad(a0)), y0 = cy + r * Math.sin(rad(a0));
+    const x1 = cx + r * Math.cos(rad(a1)), y1 = cy + r * Math.sin(rad(a1));
+    return `M ${x0.toFixed(3)} ${y0.toFixed(3)} A ${r} ${r} 0 ${(a1 - a0) > 180 ? 1 : 0} 1 ${x1.toFixed(3)} ${y1.toFixed(3)}`;
+}
+
+// 生成外圈玻璃管 SVG（defs + 图层），segments 为 [{ key, color, pct }]
+function buildCtxGlassTubeMarkup(span, segments, isLight) {
+    const R = CTX_RING_R;
+    const CIRC = CTX_RING_CIRC;
+    const W = CTX_TUBE_W;
+    const spanLen = CIRC * Math.min(100, Math.max(0, span)) / 100;
+    const startRotate = 'rotate(-90 50 50)';
+
+    const g0 = isLight ? '#f7fbff' : '#5e6f8c';
+    const g1 = isLight ? '#dde8f6' : '#3b485e';
+    const g2 = isLight ? '#b7c9e0' : '#222b39';
+    let defs = `<linearGradient id="ctx-glass-grad" x1="0" y1="0" x2="1" y2="1">` +
+        `<stop offset="0" stop-color="${g0}"/><stop offset="0.48" stop-color="${g1}"/><stop offset="1" stop-color="${g2}"/></linearGradient>`;
+    let body = '';
+
+    body += `<circle cx="50" cy="51.2" r="${R}" fill="none" stroke="${isLight ? 'rgba(40,65,100,0.13)' : 'rgba(0,0,0,0.5)'}" stroke-width="${W + 1.5}"/>`;
+    body += `<circle cx="50" cy="50" r="${R}" fill="none" stroke="url(#ctx-glass-grad)" stroke-width="${W}"/>`;
+    body += `<circle cx="50" cy="50" r="${(R - W / 2 + 0.7).toFixed(2)}" fill="none" stroke="${isLight ? 'rgba(55,85,125,0.22)' : 'rgba(0,0,0,0.6)'}" stroke-width="1.5"/>`;
+    body += `<circle cx="50" cy="50" r="${(R + W / 2 - 0.7).toFixed(2)}" fill="none" stroke="${isLight ? 'rgba(55,85,125,0.24)' : 'rgba(0,0,0,0.55)'}" stroke-width="1.4"/>`;
+
+    if (spanLen > 0.05 && segments.length) {
+        let acc = 0;
+        const topWhite = isLight ? 0.18 : 0.45;
+        const botShade = isLight ? 0.84 : 0.7;
+        for (const part of segments) {
+            const seg = spanLen * part.pct / 100;
+            if (seg <= 0.05) { acc += seg; continue; }
+            const c = ctxHexToRgb(part.color);
+            const segHex = '#' + ctxMix(c, [255, 255, 255], isLight ? 0.03 : 0.08).map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
+            const gradId = `ctx-seg-${part.key}`;
+            defs += `<linearGradient id="${gradId}" x1="0" y1="0" x2="0.2" y2="1">` +
+                `<stop offset="0" stop-color="${ctxRgbStr(ctxMix(c, [255, 255, 255], topWhite))}"/>` +
+                `<stop offset="0.5" stop-color="${segHex}"/>` +
+                `<stop offset="1" stop-color="${ctxRgbStr(isLight ? c.map(v => Math.round(v * botShade)) : ctxMix(c, [0, 0, 0], 0.3))}"/></linearGradient>`;
+            body += `<circle class="ctx-tube-seg" data-seg="${part.key}" cx="50" cy="50" r="${R}" fill="none" stroke="url(#${gradId})" stroke-width="${CTX_SEG_W}" stroke-dasharray="${seg.toFixed(3)} ${CIRC.toFixed(3)}" stroke-dashoffset="${(-acc).toFixed(3)}" transform="${startRotate}"/>`;
+            acc += seg;
+        }
+        body += `<circle cx="50" cy="50" r="${R + 3.2}" fill="none" stroke="${isLight ? 'rgba(30,45,70,0.16)' : 'rgba(0,0,0,0.24)'}" stroke-width="2" stroke-dasharray="${spanLen.toFixed(2)} ${CIRC.toFixed(2)}" transform="${startRotate}"/>`;
+        body += `<circle cx="50" cy="50" r="${R - 3.1}" fill="none" stroke="rgba(255,255,255,${isLight ? 0.5 : 0.55})" stroke-width="${isLight ? 1.3 : 1.5}" stroke-dasharray="${spanLen.toFixed(2)} ${CIRC.toFixed(2)}" stroke-linecap="round" transform="${startRotate}"/>`;
+    }
+
+    body += `<circle cx="50" cy="50" r="${(R - W / 2 + 0.6).toFixed(2)}" fill="none" stroke="rgba(255,255,255,${isLight ? 0.95 : 0.24})" stroke-width="0.9"/>`;
+    body += `<circle cx="50" cy="50" r="${(R + W / 2 - 0.6).toFixed(2)}" fill="none" stroke="rgba(255,255,255,${isLight ? 0.95 : 0.28})" stroke-width="0.9"/>`;
+    body += `<path d="${ctxArcPath(50, 50, R, -118, -30)}" fill="none" stroke="rgba(255,255,255,${isLight ? 0.62 : 0.38})" stroke-width="${isLight ? 1.4 : 2.4}" stroke-linecap="round"/>`;
+    body += `<path d="${ctxArcPath(50, 50, R - 4.4, -112, -52)}" fill="none" stroke="rgba(255,255,255,${isLight ? 0.55 : 0.32})" stroke-width="1" stroke-linecap="round"/>`;
+    body += `<path d="${ctxArcPath(50, 50, R + 3.8, 125, 162)}" fill="none" stroke="rgba(255,255,255,${isLight ? 0.65 : 0.14})" stroke-width="1.4" stroke-linecap="round"/>`;
+    body += `<circle cx="50" cy="50" r="${(R - W / 2).toFixed(2)}" fill="none" stroke="${isLight ? 'rgba(55,85,125,0.2)' : 'rgba(0,0,0,0.3)'}" stroke-width="1.2"/>`;
+
+    return `<defs>${defs}</defs>` + body;
+}
+
 function renderPerfContextCard(staleNote = '') {
     const card = $('perf-ctx-card');
     const ring = $('perf-ctx-ring');
@@ -457,36 +950,75 @@ function renderPerfContextCard(staleNote = '') {
 
     const ctx = perfState.context;
     const hasCtx = !!(ctx && ctx.pct);
-    let dominantColor = '#4f7cff';
+    let dominantColor = '#b45bff';
+    let span = 0;
+    let segments = [];
+
     if (!hasCtx) {
-        // 无构成数据时：环显示窗口占用进度（紫色），图例仍常驻 8 项并显示「—」
+        // 无构成数据时：外圈用紫色进度段，图例仍常驻 8 项并显示「—」
         dominantColor = '#b45bff';
-        ring.style.background = Number.isFinite(ratio)
-            ? `conic-gradient(#b45bff ${(ratio * 3.6).toFixed(2)}deg, var(--w-08) 0deg)`
-            : 'var(--w-08)';
+        span = Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio)) : 0;
+        if (span > 0) segments = [{ key: 'fallback', color: '#b45bff', pct: 100 }];
     } else {
-        // 整圈 = 窗口 100%，只亮起「占窗口比例」那么多弧，这段弧内部按各类占比分色。
-        // ratio 缺失（如空闲槽位未返回 n_prompt_tokens）时退化为整圈 100% 展示构成配色。
-        const span = Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio)) : 100;
-        let acc = 0;
-        const stops = [];
+        // 整圈 = 窗口 100%，只亮起「占窗口比例」那么多弧，这段弧内部按各类占比分色
+        span = Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio)) : 100;
         let maxPct = -1;
         for (const part of PERF_CONTEXT_PARTS) {
             const pct = contextPartPct(ctx, part.key);
             if (pct == null) continue;
             if (part.key !== 'template' && pct > maxPct) { maxPct = pct; dominantColor = part.color; }
-            const seg = span * pct / 100;
-            const start = acc;
-            const end = Math.min(span, acc + seg);
-            if (end > start) stops.push(`${part.color} ${start.toFixed(2)}% ${end.toFixed(2)}%`);
-            acc = end;
+            segments.push({ key: part.key, color: part.color, pct });
         }
-        ring.style.background = stops.length
-            ? `conic-gradient(${stops.join(', ')}, var(--w-08) ${span.toFixed(2)}% 100%)`
-            : 'var(--w-08)';
     }
-    // 环外柔光跟随占比最大的一类颜色（CSS 3D 层叠加，不改动态色段本身）
+
+    // 外圈玻璃管（按签名缓存，避免 500ms 内多次重绘时反复重建 SVG）
+    const isLight = ctxIsLightTheme();
+    card.classList.toggle('is-light', isLight);
     ring.style.setProperty('--ctx-glow', dominantColor);
+    const svgKey = span.toFixed(2) + '|' + isLight + '|' + segments.map(s => s.key + ':' + s.pct.toFixed(2)).join(',');
+    const dyn = $('perf-ctx-tube-dyn');
+    if (dyn && dyn.dataset.sig !== svgKey) {
+        dyn.dataset.sig = svgKey;
+        dyn.innerHTML = buildCtxGlassTubeMarkup(span, segments, isLight);
+    }
+    ring.style.filter = isLight
+        ? `drop-shadow(0 2px 4px rgba(35,60,95,.14)) drop-shadow(0 0 8px ${ctxRgba(ctxHexToRgb(dominantColor), 0.14)})`
+        : `drop-shadow(0 3px 6px rgba(0,0,0,.4)) drop-shadow(0 0 9px ${ctxRgba(ctxHexToRgb(dominantColor), 0.22)})`;
+
+    // 内孔液体玻璃球（高度 = 占窗口 %，颜色随占用率插值；无数据时高度 0 保持空玻璃井）
+    const r = Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio)) : 0;
+    const liquid = $('perf-ctx-liquid');
+    const w1 = $('perf-ctx-wave-1');
+    const w2 = $('perf-ctx-wave-2');
+    const c = ctxLiquidRgb(r);
+    const k = r / 100;
+    const whiteTop = isLight ? (0.14 - 0.1 * k) : (0.22 - 0.16 * k);
+    const whiteWave = 0.34 - 0.22 * k;
+    const topC = ctxMix(c, [255, 255, 255], whiteTop);
+    const botC = isLight ? c.map(v => Math.round(v * 0.86)) : ctxMix(c, [0, 0, 0], 0.12);
+    if (liquid) {
+        liquid.style.height = r + '%';
+        liquid.style.background = 'linear-gradient(180deg, '
+            + ctxRgba(topC, isLight ? 0.56 : 0.44) + ' 0%, '
+            + ctxRgba(c, isLight ? 0.78 : 0.62) + ' 35%, '
+            + ctxRgba(botC, isLight ? 0.88 : 0.72) + ' 100%)';
+        liquid.style.opacity = r < 0.2 ? '0' : '1';
+    }
+    if (w1) w1.setAttribute('fill', ctxRgba(topC, isLight ? 0.72 : 0.55));
+    if (w2) w2.setAttribute('fill', ctxRgba(ctxMix(c, [255, 230, 190], whiteWave), isLight ? 0.4 : 0.32));
+
+    const holeEl = $('perf-ctx-ring-hole');
+    if (holeEl) {
+        if (!isLight) {
+            holeEl.classList.remove('val-on-liquid', 'cap-on-liquid');
+            ringValue.style.textShadow = '0 1px 3px rgba(0,0,0,.75), 0 0 6px rgba(0,0,0,.5), 0 0 10px ' + ctxRgba(c, 0.45);
+        } else {
+            ringValue.style.textShadow = '';
+            const deepLiquid = r >= 76; // 进入橙/红深色液体区才换白字；绿/黄液体上深字更清晰
+            holeEl.classList.toggle('val-on-liquid', deepLiquid);
+            holeEl.classList.toggle('cap-on-liquid', deepLiquid);
+        }
+    }
 
     const rows = PERF_CONTEXT_PARTS.map(part => {
         const pct = contextPartPct(ctx, part.key);
@@ -624,21 +1156,70 @@ export async function fetchPerfData() {
     }
 }
 
+// 后台轻量采样：只在本次会话打开过性能面板后启用，切到其他标签/软件时仍以 1s 间隔
+// 记录 /api/perf/metrics 里的 TPS 序列（不拉构成与预填充接口，也不操作隐藏 DOM），避免数据断层。
+const PERF_BG_POLL_MS = 1000;
+let bgTimer = null;
+let bgToken = 0;
+let everFullPerf = false;
+
+async function fetchPerfBgSample(token) {
+    try {
+        const data = await perfFetchJson(PERF_API_BASE);
+        if (token !== bgToken || perfState.running) return;
+        if (Array.isArray(data) && data.length) {
+            recordPerfTmPoints(data);
+            const latest = data[data.length - 1];
+            if (latest && typeof latest === 'object') perfState.latest = latest;
+        }
+    } catch {
+        // 后台采样失败静默忽略，回到前台后全量轮询会恢复
+    }
+}
+
+function stopPerfBgSampling() {
+    bgToken++;
+    if (bgTimer) {
+        clearInterval(bgTimer);
+        bgTimer = null;
+    }
+}
+
+function startPerfBgSampling() {
+    if (bgTimer || !everFullPerf || perfState.running) return;
+    const token = ++bgToken;
+    fetchPerfBgSample(token);
+    bgTimer = setInterval(() => fetchPerfBgSample(token), PERF_BG_POLL_MS);
+}
+
 export function startPerfPolling() {
+    stopPerfBgSampling();
+    everFullPerf = true;
     if (perfState.running) return;
     perfState.running = true;
     perfState.runId++;
+    drawPerfTmChart();
+    if (!tmTimer) tmTimer = setInterval(() => { if (perfState.running) drawPerfTmChart(); }, 250);
     fetchPerfData();
 }
 
 export function stopPerfPolling() {
-    if (!perfState.running) return;
+    stopPerfBgSampling();
+    if (!perfState.running) {
+        abortPerfRequests();
+        return;
+    }
     perfState.running = false;
     perfState.runId++;
     if (perfState.timer) {
         clearTimeout(perfState.timer);
         perfState.timer = null;
     }
+    if (tmTimer) {
+        clearInterval(tmTimer);
+        tmTimer = null;
+    }
+    tmHoverT = null;
     // 中止在途请求，避免卡住的请求拖住后续轮询
     abortPerfRequests();
 }
@@ -648,12 +1229,19 @@ export function syncPerfPolling() {
         startPerfPolling();
     } else {
         stopPerfPolling();
+        startPerfBgSampling();
     }
 }
 
 export function initPerfMonitor() {
     ensureTurnTimeCardPlacement();
     renderTurnTimeCard();
+    initPerfTaskManagerCard();
+    renderPerfContextCard();
+    document.addEventListener('llama-theme-change', () => {
+        renderPerfContextCard();
+        drawPerfTmChart();
+    });
     document.addEventListener('visibilitychange', syncPerfPolling);
     syncPerfPolling();
 }

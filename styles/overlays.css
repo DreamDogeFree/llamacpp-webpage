@@ -30,7 +30,7 @@
 }
 .menu-icon-btn:hover { background: var(--w-14); }
 
-/* 行尾三点按钮：只在 hover / active 时浮现，占位固定避免文字跳动 */
+/* 行尾三点按钮：只在悬停（或键盘聚焦）时浮现，占位固定避免文字跳动 */
 .row-more {
   width: 18px; height: 18px; flex-shrink: 0;
   display: inline-flex; align-items: center; justify-content: center;
@@ -41,8 +41,7 @@
 }
 .row-more:focus-visible { opacity: 1; pointer-events: auto; outline: 2px solid var(--accent-2, #8b9cf5); outline-offset: 1px; }
 .row-more svg { width: 16px; height: 16px; }
-.conv-item:hover .row-more, .conv-item.active .row-more,
-.folder-item:hover .row-more, .folder-item.active .row-more {
+.conv-item:hover .row-more, .folder-item:hover .row-more {
   opacity: 1; pointer-events: auto;
 }
 .row-more:hover { background: var(--w-12); color: var(--text-1); }
@@ -66,13 +65,6 @@ html.temp-mode .row-more { display: none; }
 .row-menu .menu-item.primary {
   background: var(--indigo-22); color: var(--text-1);
 }
-.row-menu-name-row { display: flex; align-items: center; gap: 4px; padding: 2px; }
-.row-menu-name-row input {
-  flex: 1; min-width: 0; padding: 6px 8px;
-  background: var(--input-bg); border: 1px solid var(--w-12);
-  border-radius: 6px; color: var(--text-1); font-size: 12.5px;
-  font-family: inherit; outline: none;
-}
 .row-menu-confirm { padding: 4px 4px 2px; }
 .row-menu-confirm-text {
   padding: 4px 6px 8px; color: var(--text-2);
@@ -88,6 +80,38 @@ html.temp-mode .row-more { display: none; }
   background: var(--menu-bg); border: 1px solid var(--w-12);
   border-radius: 10px; box-shadow: 0 12px 32px var(--k-04);
 }
+
+/* 顶栏标题点击后的对话属性面板（固定定位，位置由 JS 按标题位置计算） */
+.conv-props {
+  position: fixed; z-index: 85;
+  width: 320px; max-width: calc(100vw - 16px);
+  padding: 12px 14px 8px;
+  background: var(--menu-bg); border: 1px solid var(--w-12);
+  border-radius: 12px; box-shadow: 0 16px 40px var(--k-04);
+  font-size: 12.5px; color: var(--text-2);
+}
+.conv-props-title {
+  font-size: 12px; font-weight: 600; letter-spacing: .04em;
+  color: var(--muted-2); margin-bottom: 8px;
+}
+.conv-props-rows { display: grid; gap: 7px; }
+.conv-props-row { display: flex; align-items: center; gap: 8px; min-height: 22px; }
+.conv-props-key { flex: none; width: 76px; color: var(--muted-2); }
+.conv-props-val {
+  flex: 1 1 auto; min-width: 0; color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.conv-props-id { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; color: var(--accent-3); }
+.conv-props-copy {
+  flex: none; padding: 2px 8px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--w-12); background: var(--w-07);
+  color: var(--text-2); font-size: 11.5px; font-family: inherit;
+}
+.conv-props-copy:hover { background: var(--w-12); color: var(--text-1); }
+.conv-props-divider { height: 1px; background: var(--w-09); margin: 10px 0 6px; }
+.conv-props-locate { display: block; }
+.conv-props-locate:disabled { opacity: .45; cursor: not-allowed; }
 .selection-menu {
   position: fixed; z-index: 90;
   display: flex; align-items: center; gap: 4px;

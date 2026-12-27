@@ -1,7 +1,7 @@
 import { ensureConversation, ensureMessageIds } from './conversations.js';
 import { expireAskForConv, showAskCard } from './ask-card.js';
 import { findStreamingNodes, finishGenerationTask, startGenerationTask, stopGenerationForConv } from './generation.js';
-import { clearPendingImages } from './images.js';
+import { clearPendingImages, pulseVisionWarning } from './images.js';
 import { buildPayloadMessages } from './payload.js';
 import { pendingQuoteStillPresent } from './quote-format.js';
 import { appendReasoning, ensureStreamingReasoningPanel, scheduleReasoningRender, updateReasoningPanel } from './reasoning.js';
@@ -10,7 +10,7 @@ import { createThinkSplitter } from './think-stream.js';
 import { autosizeInput, enterChatLayout } from './view.js';
 import { readSse } from '../core/api.js';
 import { API_BASE } from '../core/config.js';
-import { warnIfOffline } from '../core/connection.js';
+import { modelLacksVision, warnIfOffline } from '../core/connection.js';
 import { els } from '../core/dom.js';
 import { emit } from '../core/events.js';
 import { currentViewConvId, isConvGenerating, saveConversations, state } from '../core/store.js';
@@ -27,6 +27,11 @@ export async function sendMessage(text, images) {
     const imageList = Array.isArray(images) ? images : [];
     const userText = String(text || '').trim();
     if (isConvGenerating(currentViewConvId()) || (!userText && !imageList.length)) return;
+    // 当前模型不支持图片：发送前拦截，避免发出去后由上游报 500
+    if (imageList.length && modelLacksVision()) {
+        pulseVisionWarning();
+        return;
+    }
     if (warnIfOffline()) return; // 模型未连接且用户取消发送时中止
 
     const conv = ensureConversation();
@@ -288,6 +293,10 @@ export function submitFromInput() {
     const value = els.promptInput.value;
     const images = state.pendingImages.slice();
     if (isConvGenerating(currentViewConvId()) || (!value.trim() && !images.length)) return;
+    if (images.length && modelLacksVision()) {
+        pulseVisionWarning();
+        return;
+    }
     sendMessage(value, images);
 }
 

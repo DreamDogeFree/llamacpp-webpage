@@ -1,17 +1,19 @@
 import { conversationsForFolder, createFolder, getActiveConversation, sortConversations, switchConversation, toggleFolder } from '../chat/conversations.js';
 import { stopGenerationForConv } from '../chat/generation.js';
 import { enterChatLayout, enterEmptyLayout, updateButtons } from '../chat/view.js';
+import { syncTopbarTitle } from '../chat/topbar.js';
+import { API_BASE } from '../core/config.js';
 import { els } from '../core/dom.js';
 import { emit, on } from '../core/events.js';
 import { closeMenusExcept, registerMenu } from '../core/menus.js';
 import { isConvGenerating, saveConversations, saveFolders, saveToolLogs, saveTrash, saveUiState, state } from '../core/store.js';
 import { formatFileSize, formatFileTime, relativeTime } from '../core/utils.js';
+import { showToast } from '../features/soft-reload.js';
 import { toggleFileFolder, unsubscribeAllFileDirs } from './files.js';
 import { createFileIconElement } from './file-icons.js';
 import { openFilePreview } from './preview.js';
 
-// 行菜单当前待执行的重命名/确认回调（菜单 DOM 常驻，回调按打开的对象动态绑定）
-export let pendingRowMenuRename = null;
+// 行菜单当前待执行的确认回调（菜单 DOM 常驻，回调按打开的对象动态绑定）
 export let pendingRowMenuConfirm = null;
 export let rowMenuAnchorRect = null;
 
@@ -50,7 +52,11 @@ export function appendConversationRow(conv, depth = 0) {
     }
     const titleSpan = document.createElement('span');
     titleSpan.className = 'conv-title ftree-name';
-    titleSpan.textContent = conv.title || '新对话';
+    const titleText = document.createElement('span');
+    titleText.className = 'name-scroll';
+    titleText.textContent = conv.title || '新对话';
+    titleText.dataset.name = conv.title || '新对话';
+    titleSpan.appendChild(titleText);
     const timeSpan = document.createElement('span');
     timeSpan.className = 'conv-time ftree-meta';
     timeSpan.textContent = relativeTime(conv.updatedAt);
@@ -84,6 +90,17 @@ export function appendConversationRow(conv, depth = 0) {
             event.preventDefault();
             event.stopPropagation();
             openRowMenu({ type: 'conversation', id: conv.id }, target.closest('.row-more'));
+            return;
+        }
+        // 双击检测用 click 的 detail：第一次 click 会触发 switchConversation 重建整棵树，
+        // 原行被销毁，浏览器不会在同一元素上派发 dblclick；第二次 click 落在新行上且 detail=2。
+        if (event.detail >= 2) {
+            startInlineRename(row, titleSpan, titleText, conv.title || '新对话', name => {
+                conv.title = name;
+                saveConversations();
+                renderWorkspaceTree();
+                syncTopbarTitle();
+            });
             return;
         }
         switchConversation(conv.id);
@@ -133,7 +150,6 @@ export function positionRowMenu() {
 }
 
 export function closeRowMenu() {
-    pendingRowMenuRename = null;
     pendingRowMenuConfirm = null;
     rowMenuAnchorRect = null;
     state.rowMenuOpen = false;
@@ -144,16 +160,16 @@ registerMenu('rowMenu', closeRowMenu);
 
 export function renderRowMenu() {
     if (!els.rowMenu) return;
-    pendingRowMenuRename = null;
     pendingRowMenuConfirm = null;
     els.rowMenuMain.classList.remove('hidden');
-    els.rowMenuNameRow.classList.add('hidden');
     els.rowMenuConfirm.classList.add('hidden');
-    [els.rowMenuRename, els.rowMenuDelete, els.rowMenuPin, els.rowMenuDissolve]
-        .forEach(el => {
-            el.classList.add('hidden');
-            el.classList.remove('danger');
-        });
+    [
+        els.rowMenuRename, els.rowMenuDelete, els.rowMenuPin, els.rowMenuDissolve,
+        els.rowMenuOpenLocation, els.rowMenuCopyPath, els.rowMenuOpenDefault
+    ].forEach(el => {
+        el.classList.add('hidden');
+        el.classList.remove('danger');
+    });
 
     const context = state.rowMenuContext;
     if (!context) return closeRowMenu();
@@ -174,12 +190,16 @@ export function renderRowMenu() {
         if (!folder) return closeRowMenu();
         els.rowMenuRename.classList.remove('hidden');
         els.rowMenuDissolve.classList.remove('hidden');
+    } else if (context.type === 'file') {
+        els.rowMenuOpenLocation.classList.remove('hidden');
+        els.rowMenuCopyPath.classList.remove('hidden');
+        els.rowMenuOpenDefault.classList.remove('hidden');
     }
 }
 
 export function openRowMenu(context, anchor) {
-    // 临时模式下左侧列表只是参考，不允许改动不会持久化的普通会话
-    if (!els.rowMenu || !anchor || state.tempMode) return;
+    // 临时模式下不允许改动不会持久化的普通会话；文件操作与会话无关，放行
+    if (!els.rowMenu || !anchor || (state.tempMode && context?.type !== 'file')) return;
     closeMenusExcept('rowMenu');
     state.rowMenuOpen = true;
     state.rowMenuContext = context;
@@ -189,50 +209,109 @@ export function openRowMenu(context, anchor) {
     positionRowMenu();
 }
 
-export function startRowRename() {
+/* ===== 原地重命名：直接在行的名字元素上 contentEditable，不弹新浮层 =====
+ * row 为整行（用于加 .renaming 暂停跑马灯），nameBox 为承载溢出的容器，
+ * textEl 为内层 .name-scroll（真正可编辑、滚动的元素）。 */
+export function startInlineRename(row, nameBox, textEl, original, onCommit) {
+    if (!row || !nameBox || !textEl || state.tempMode) return;
+    if (textEl.isContentEditable) return;
+
+    closeRowMenu();
+    row.classList.add('renaming');
+    nameBox.classList.add('renaming');
+    nameBox.classList.remove('truncated');
+    nameBox.removeAttribute('title');
+    textEl.textContent = original;
+    textEl.contentEditable = 'true';
+    textEl.spellcheck = false;
+
+    let composing = false;
+    let finished = false;
+    const finish = (commit) => {
+        if (finished) return;
+        finished = true;
+        textEl.removeEventListener('keydown', onKeydown);
+        textEl.removeEventListener('blur', onBlur);
+        textEl.removeEventListener('paste', onPaste);
+        textEl.removeEventListener('compositionstart', onCompStart);
+        textEl.removeEventListener('compositionend', onCompEnd);
+        textEl.contentEditable = 'false';
+        const name = textEl.textContent.replace(/\r?\n/g, ' ').trim();
+        if (!commit || !name || name === original) {
+            textEl.textContent = original;
+            row.classList.remove('renaming');
+            nameBox.classList.remove('renaming');
+            applyNameOverflowTitle(nameBox, original);
+            return;
+        }
+        // onCommit 会触发 renderWorkspaceTree 重建 DOM，行与名字元素随之刷新
+        onCommit(name);
+    };
+    const onKeydown = event => {
+        event.stopPropagation();
+        if (event.key === 'Enter' && !composing && !event.isComposing) {
+            event.preventDefault();
+            finish(true);
+        } else if (event.key === 'Escape') {
+            event.preventDefault();
+            finish(false);
+        }
+    };
+    const onBlur = () => finish(true);
+    const onPaste = event => {
+        event.preventDefault();
+        const text = (event.clipboardData || window.clipboardData).getData('text/plain').replace(/\r?\n/g, ' ');
+        if (document.execCommand) document.execCommand('insertText', false, text);
+        else textEl.textContent += text;
+    };
+    const onCompStart = () => { composing = true; };
+    const onCompEnd = () => { composing = false; };
+    textEl.addEventListener('keydown', onKeydown);
+    textEl.addEventListener('blur', onBlur);
+    textEl.addEventListener('paste', onPaste);
+    textEl.addEventListener('compositionstart', onCompStart);
+    textEl.addEventListener('compositionend', onCompEnd);
+
+    textEl.focus();
+    const range = document.createRange();
+    range.selectNodeContents(textEl);
+    const sel = window.getSelection();
+    if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+    }
+}
+
+// 从下拉菜单「重命名」进入：按 context 找到对应行与名字元素，复用原地重命名
+function startRenameFromMenu() {
     const context = state.rowMenuContext;
-    if (!context) return;
-    let current = '';
+    if (!context) return closeRowMenu();
     if (context.type === 'conversation') {
         const conv = state.conversations.find(c => c.id === context.id);
-        if (!conv) return closeRowMenu();
-        current = conv.title || '新对话';
-        pendingRowMenuRename = name => {
+        const row = els.workspaceTree.querySelector('.conv-item[data-conv-id="' + CSS.escape(context.id) + '"]');
+        if (!conv || !row) return closeRowMenu();
+        const nameBox = row.querySelector('.conv-title');
+        startInlineRename(row, nameBox, nameBox.querySelector('.name-scroll'), conv.title || '新对话', name => {
             conv.title = name;
             saveConversations();
             renderWorkspaceTree();
-        };
-    } else {
+            syncTopbarTitle();
+        });
+    } else if (context.type === 'folder') {
         const folder = state.folders.find(f => f.id === context.id);
-        if (!folder) return closeRowMenu();
-        current = folder.name;
-        pendingRowMenuRename = name => {
+        const row = els.workspaceTree.querySelector('.folder-item[data-folder-id="' + CSS.escape(context.id) + '"]');
+        if (!folder || !row) return closeRowMenu();
+        const nameBox = row.querySelector('.folder-name');
+        startInlineRename(row, nameBox, nameBox.querySelector('.name-scroll'), folder.name, name => {
             folder.name = name;
             saveFolders();
             renderWorkspaceTree();
-        };
+        });
     }
-    els.rowMenuMain.classList.add('hidden');
-    els.rowMenuNameRow.classList.remove('hidden');
-    els.rowMenuNameInput.value = current;
-    positionRowMenu();
-    els.rowMenuNameInput.focus();
-    els.rowMenuNameInput.select();
-}
-
-export function commitRowRename() {
-    const name = els.rowMenuNameInput.value.trim();
-    if (!name) {
-        els.rowMenuNameInput.focus();
-        return;
-    }
-    if (pendingRowMenuRename) pendingRowMenuRename(name);
-    closeRowMenu();
 }
 
 export function showRowConfirm(message, confirmLabel, onConfirm) {
     els.rowMenuMain.classList.add('hidden');
-    els.rowMenuNameRow.classList.add('hidden');
     els.rowMenuConfirm.classList.remove('hidden');
     els.rowMenuConfirmText.textContent = message;
     els.rowMenuConfirmOk.textContent = confirmLabel;
@@ -309,13 +388,69 @@ export function requestDissolveFolder(context) {
     );
 }
 
+/* ===== 文件行三点菜单动作：打开文件位置 / 复制路径 / 用默认程序打开 ===== */
+
+async function runFileAction(action) {
+    const context = state.rowMenuContext;
+    if (!context || context.type !== 'file') return closeRowMenu();
+    const relPath = context.path;
+    closeRowMenu();
+    try {
+        const response = await fetch(API_BASE + '/api/file/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: relPath, action })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) {
+            throw new Error(data.error?.message || ('HTTP ' + response.status));
+        }
+        if (action === 'copy-path') {
+            const absPath = data.path;
+            if (!absPath) throw new Error('未返回文件路径');
+            try {
+                await navigator.clipboard.writeText(absPath);
+            } catch {
+                // 非安全上下文回退：临时 textarea + execCommand
+                const ta = document.createElement('textarea');
+                ta.value = absPath;
+                ta.style.cssText = 'position:fixed;opacity:0;left:-9999px;';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                ta.remove();
+            }
+            showToast('已复制路径');
+        } else if (action === 'reveal') {
+            showToast('已打开文件位置');
+        } else if (action === 'open') {
+            showToast('已用默认程序打开');
+        }
+    } catch (error) {
+        showToast('操作失败：' + (error.message || '未知错误'));
+    }
+}
+
 export function initRowMenu() {
     if (!els.rowMenu) return;
     els.rowMenu.addEventListener('click', event => event.stopPropagation());
 
+    els.rowMenuOpenLocation.addEventListener('click', event => {
+        event.stopPropagation();
+        runFileAction('reveal');
+    });
+    els.rowMenuCopyPath.addEventListener('click', event => {
+        event.stopPropagation();
+        runFileAction('copy-path');
+    });
+    els.rowMenuOpenDefault.addEventListener('click', event => {
+        event.stopPropagation();
+        runFileAction('open');
+    });
+
     els.rowMenuRename.addEventListener('click', event => {
         event.stopPropagation();
-        startRowRename();
+        startRenameFromMenu();
     });
     els.rowMenuDelete.addEventListener('click', event => {
         event.stopPropagation();
@@ -328,26 +463,6 @@ export function initRowMenu() {
     els.rowMenuDissolve.addEventListener('click', event => {
         event.stopPropagation();
         if (state.rowMenuContext) requestDissolveFolder(state.rowMenuContext);
-    });
-
-    els.rowMenuNameConfirm.addEventListener('click', event => {
-        event.stopPropagation();
-        commitRowRename();
-    });
-    els.rowMenuNameCancel.addEventListener('click', event => {
-        event.stopPropagation();
-        closeRowMenu();
-    });
-    els.rowMenuNameInput.addEventListener('click', event => event.stopPropagation());
-    els.rowMenuNameInput.addEventListener('keydown', event => {
-        event.stopPropagation();
-        if (event.key === 'Enter') {
-            event.preventDefault();
-            commitRowRename();
-        } else if (event.key === 'Escape') {
-            event.preventDefault();
-            closeRowMenu();
-        }
     });
 
     els.rowMenuConfirmCancel.addEventListener('click', event => {
@@ -389,10 +504,17 @@ export function fileDirHasMatchingChild(path, query) {
 let overflowQueue = null;
 
 function measureNameOverflow(node, fullName) {
-    const truncated = node.scrollWidth > node.clientWidth + 1;
+    const overflow = node.scrollWidth - node.clientWidth;
+    const truncated = overflow > 1;
     node.classList.toggle('truncated', truncated);
-    if (truncated) node.title = fullName;
-    else node.removeAttribute('title');
+    if (truncated) {
+        node.title = fullName;
+        // 跑马灯时长按整段文字宽度线性换算（约 60px/s），长名字不会滚得过快
+        node.style.setProperty('--marquee-duration', Math.max(4, node.scrollWidth / 60).toFixed(1) + 's');
+    } else {
+        node.removeAttribute('title');
+        node.style.removeProperty('--marquee-duration');
+    }
 }
 
 export function applyNameOverflowTitle(node, fullName) {
@@ -409,12 +531,19 @@ function flushOverflowTitles() {
     overflowQueue = null;
     if (!queue || !queue.length) return;
     // 读阶段：只测量，不写样式
-    const flags = queue.map(([node]) => node.scrollWidth > node.clientWidth + 1);
-    // 写阶段：统一写 class / title
+    const metrics = queue.map(([node]) => ({ overflow: node.scrollWidth - node.clientWidth, scrollWidth: node.scrollWidth }));
+    // 写阶段：统一写 class / title / 跑马灯时长
     queue.forEach(([node, fullName], index) => {
-        node.classList.toggle('truncated', flags[index]);
-        if (flags[index]) node.title = fullName;
-        else node.removeAttribute('title');
+        const { overflow, scrollWidth } = metrics[index];
+        const truncated = overflow > 1;
+        node.classList.toggle('truncated', truncated);
+        if (truncated) {
+            node.title = fullName;
+            node.style.setProperty('--marquee-duration', Math.max(4, scrollWidth / 60).toFixed(1) + 's');
+        } else {
+            node.removeAttribute('title');
+            node.style.removeProperty('--marquee-duration');
+        }
     });
 }
 
@@ -427,9 +556,15 @@ export function renderFileLevel(dirPath, depth, query) {
 
     for (const entry of entries) {
         const isDir = entry.type === 'dir';
-        const row = document.createElement('button');
-        row.type = 'button';
-        if (isDir) row.setAttribute('aria-expanded', 'false');
+        // 文件行用 div[role=button]：内部要放真正的文件操作三点按钮，避免 button 嵌套 button
+        const row = document.createElement(isDir ? 'button' : 'div');
+        if (isDir) {
+            row.type = 'button';
+            row.setAttribute('aria-expanded', 'false');
+        } else {
+            row.setAttribute('role', 'button');
+            row.tabIndex = 0;
+        }
 
         const isExpanded = isDir && state.expandedFiles.has(entry.path);
         const forceExpanded = isDir && !!query && fileDirHasMatchingChild(entry.path, query);
@@ -448,6 +583,20 @@ export function renderFileLevel(dirPath, depth, query) {
         chevron.className = 'ftree-chevron';
         if (isDir) {
             chevron.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>';
+        } else {
+            // 文件行在折叠箭头同一位置放三点按钮（悬停显示），点击弹出文件操作菜单
+            const more = document.createElement('button');
+            more.type = 'button';
+            more.className = 'ftree-more';
+            more.title = '文件操作';
+            more.setAttribute('aria-label', '文件操作');
+            more.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>';
+            more.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                openRowMenu({ type: 'file', path: entry.path }, more);
+            });
+            chevron.appendChild(more);
         }
         row.appendChild(chevron);
 
@@ -473,6 +622,13 @@ export function renderFileLevel(dirPath, depth, query) {
             if (state.previewOpen && state.previewPath === entry.path) row.classList.add('active');
             if (state.treeHighlightPath && state.treeHighlightPath === entry.path) row.classList.add('path-highlight');
             row.addEventListener('click', () => openFilePreview(entry));
+            row.addEventListener('keydown', event => {
+                if (event.target !== row) return;
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    openFilePreview(entry);
+                }
+            });
         }
         els.workspaceTree.appendChild(row);
         applyNameOverflowTitle(name, entry.name);
@@ -588,11 +744,17 @@ function buildWorkspaceTree() {
         chevron.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>';
         const icon = document.createElement('span');
         icon.className = 'ftree-icon';
-        icon.innerHTML = '<svg class="folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2h9A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>';
+        // 分组文件夹两态图标：闭合 / 打开，展开时由 CSS 按 .expanded 切换
+        icon.innerHTML = '<svg class="folder-icon folder-icon-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2h9A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>'
+            + '<svg class="folder-icon folder-icon-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"><path transform="translate(12 11.5) scale(0.86) translate(-12 -11.5)" d="M6 14l1.45-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.55 6a2 2 0 0 1-1.94 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.93a2 2 0 0 1 1.66.9l.82 1.2a2 2 0 0 0 1.66.9H18a2 2 0 0 1 2 2v2"/></svg>';
 
         const nameSpan = document.createElement('span');
         nameSpan.className = 'folder-name ftree-name';
-        nameSpan.textContent = def.name;
+        const folderNameText = document.createElement('span');
+        folderNameText.className = 'name-scroll';
+        folderNameText.textContent = def.name;
+        folderNameText.dataset.name = def.name;
+        nameSpan.appendChild(folderNameText);
 
         // 右侧功能作为整体固定，长名称只在自己的区域里省略
         const actions = document.createElement('span');

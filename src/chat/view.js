@@ -4,6 +4,7 @@ import { els } from '../core/dom.js';
 import { updateRailMarkers } from '../sidebar/rail.js';
 import { syncModeSwitch } from '../features/mode-switch.js';
 import { syncThinkingToggle } from '../features/thinking-toggle.js';
+import { syncTopbarTitle } from './topbar.js';
 
 /* ===== 主区域布局切换（空态 hero / 聊天态）与输入框尺寸、停止按钮状态 ===== */
 
@@ -18,6 +19,7 @@ export function enterChatLayout() {
     syncModeSwitch();
     autosizeInput();
     updateRailMarkers();
+    syncTopbarTitle();
 }
 
 export function enterEmptyLayout() {
@@ -31,6 +33,7 @@ export function enterEmptyLayout() {
     els.composerSlot.classList.add('hidden');
     syncModeSwitch();
     autosizeInput();
+    syncTopbarTitle();
 }
 
 export function autosizeInput() {

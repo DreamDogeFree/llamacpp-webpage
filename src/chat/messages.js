@@ -1,4 +1,4 @@
-import { ensureMessageIds, getActiveConversation } from './conversations.js';
+import { ensureMessageIds, getActiveConversation, branchConversation } from './conversations.js';
 
 import { createImageThumb, filesToImages, imageFilesFromDataTransfer } from './images.js';
 import { pendingQuoteStillPresent } from './quote-format.js';
@@ -6,11 +6,13 @@ import { buildReasoningPanel, stripRoundMarkers } from './reasoning.js';
 import { buildAskRecord, hasPendingAsk, syncAskDock } from './ask-card.js';
 import { openRegenMenu, regenerateAfterEdit } from './regenerate.js';
 import { renderRichTextInto } from './rich-text.js';
-import { warnIfOffline } from '../core/connection.js';
+import { getExpertDisplayName } from './topbar.js';
+import { modelLacksVision, warnIfOffline } from '../core/connection.js';
 import { els } from '../core/dom.js';
 import { currentViewConvId, isConvGenerating, saveConversations, saveUiState, state } from '../core/store.js';
 import { copyTextToClipboard, formatSystemTime, stripThinkBlocks, stripToolMarkerLines, stripToolRefs } from '../core/utils.js';
 import { renderRail } from '../sidebar/rail.js';
+import { showToast } from '../features/soft-reload.js';
 import { emit, on } from '../core/events.js';
 
 export function renderMessages() {
@@ -30,7 +32,9 @@ export function renderMessages() {
         const role = document.createElement('div');
         role.className = 'role';
         const roleLabel = document.createElement('span');
-        roleLabel.textContent = message.role === 'user' ? '你' : '助手';
+        roleLabel.className = 'role-label';
+        // 助手气泡上方显示该会话当前绑定的专家名（未绑定/已删除回退为「通用助手」）
+        roleLabel.textContent = message.role === 'user' ? '你' : getExpertDisplayName(conv);
         role.appendChild(roleLabel);
         // 用户消息气泡上方显示发送时间戳（临时对话不展示）
         if (message.role === 'user' && typeof message.time === 'string' && message.time
@@ -123,6 +127,21 @@ export function renderMessages() {
                 openRegenMenu(regenBtn, index);
             });
             actions.appendChild(regenBtn);
+
+            // 分支：从这条模型消息分支出新会话（临时对话不保存，不提供分支）
+            if (!state.tempMode) {
+                const branchBtn = document.createElement('button');
+                branchBtn.type = 'button';
+                branchBtn.className = 'msg-action-btn';
+                branchBtn.title = '从此消息分支出新对话';
+                branchBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg><span class="msg-action-label">分支</span>';
+                branchBtn.addEventListener('click', event => {
+                    event.stopPropagation();
+                    const created = branchConversation(index);
+                    if (created) showToast('已创建分支：' + created.title);
+                });
+                actions.appendChild(branchBtn);
+            }
         }
 
         item.appendChild(role);
@@ -176,8 +195,17 @@ export function startUserEdit(item, message, index) {
     strip.className = 'msg-editor-images';
     let draftImages = Array.isArray(message.images) ? message.images.map(image => ({ ...image })) : [];
 
+    // 当前模型不支持图片时的发送前提示：带图状态下确认被拦截
+    const visionWarning = document.createElement('div');
+    visionWarning.className = 'msg-editor-warning hidden';
+    visionWarning.setAttribute('role', 'alert');
+    visionWarning.textContent = '当前模型不支持图片，无法发送；请移除图片后再试';
+
     const renderStrip = () => {
         strip.innerHTML = '';
+        const blocked = draftImages.length > 0 && modelLacksVision();
+        strip.classList.toggle('unsupported', blocked);
+        visionWarning.classList.toggle('hidden', !blocked);
         draftImages.forEach((image, imageIndex) => {
             strip.appendChild(createImageThumb(image, () => {
                 draftImages.splice(imageIndex, 1);
@@ -210,6 +238,14 @@ export function startUserEdit(item, message, index) {
         const nextText = textarea.value.trim();
         if (!nextText && !draftImages.length) {
             textarea.focus();
+            return;
+        }
+        // 当前模型不支持图片：带图状态下不提交、不落盘，抖动提示条
+        if (draftImages.length && modelLacksVision()) {
+            visionWarning.classList.remove('hidden');
+            visionWarning.classList.remove('pulse');
+            void visionWarning.offsetWidth;
+            visionWarning.classList.add('pulse');
             return;
         }
         // 离线确认取消时不修改也不落盘原消息，退出编辑态恢复原内容
@@ -248,6 +284,7 @@ export function startUserEdit(item, message, index) {
 
     editor.appendChild(textarea);
     editor.appendChild(strip);
+    editor.appendChild(visionWarning);
     editor.appendChild(actionRow);
     body.appendChild(editor);
     autosizeEditor();

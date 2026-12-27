@@ -1,22 +1,36 @@
 /* ===== 用户输入快速定位：右侧常驻刻度，悬停展开列表 ===== */
 .msg-rail {
+  /* 横条三档长度：A 基础最短 / B 仅面板内被指向的未选中行 / C 选中（此处）行 */
+  --rail-w-a: 9px;
+  --rail-w-b: 13px;
+  --rail-w-c: 17px;
   position: absolute; top: 0; right: 14px; bottom: 0;
   width: 22px; z-index: 6;
 }
 .msg-rail.hidden { display: none; }
-.msg-rail-dashes { position: absolute; inset: 0; }
+.msg-rail-dashes { position: absolute; inset: 0; z-index: 2; }
+/* 展开完成后竖列横条退场（它们已飞入面板成为行内横条）；飞行期间保持可见 */
+.msg-rail.is-open:not(.is-flying) .msg-rail-dashes { opacity: 0; pointer-events: none; }
+.msg-rail.is-flying .msg-rail-dashes { pointer-events: none; }
 .msg-dash {
   position: absolute; right: 2px;
-  width: 9px; height: 2px; border-radius: 2px;
+  width: var(--rail-w-a); height: 2px; border-radius: 2px;
   border: none; padding: 0;
   background: var(--muted-4); cursor: pointer;
   transform: translateY(-50%);
   transition: width .15s ease, background .15s ease;
 }
-.msg-dash:hover { width: 14px; background: var(--muted-2); }
-.msg-dash.active { width: 17px; background: var(--text-1); }
+/* 收起态只有当前项高亮（C 档）；B 档只出现在展开面板中被指向的未选中行 */
+.msg-dash.active { width: var(--rail-w-c); background: var(--text-1); }
+/* 端点渐变：该方向上还有被折叠的消息时，端点横条只在左端尾部渐隐（主体保持实色）；
+   展开/飞行时取消渐变，横条变回实色飞入面板 */
+.msg-rail:not(.is-open):not(.is-flying) .msg-dash.is-fade-top,
+.msg-rail:not(.is-open):not(.is-flying) .msg-dash.is-fade-bottom {
+  -webkit-mask-image: linear-gradient(to left, #000 0, #000 55%, transparent 100%);
+  mask-image: linear-gradient(to left, #000 0, #000 55%, transparent 100%);
+}
 .msg-rail-panel {
-  position: absolute; top: 50%; right: 100%;
+  position: absolute; top: 50%; right: 0; z-index: 1;
   width: 286px; max-height: min(70vh, 620px);
   overflow-y: auto; padding: 8px;
   background: var(--menu-bg); border: 1px solid var(--w-12);
@@ -24,14 +38,20 @@
   box-shadow: 0 12px 32px var(--k-35), inset 0 1px 0 var(--glass-highlight);
   backdrop-filter: var(--panel-blur);
   -webkit-backdrop-filter: var(--panel-blur);
-  opacity: 0; visibility: hidden;
-  transform: translateY(-50%) translateX(6px);
-  transition: opacity .16s ease, transform .16s ease, visibility .16s;
+  scrollbar-width: thin;
+  scrollbar-color: var(--w-30) transparent;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transform-origin: right center;
+  transform: translateY(-50%) translateX(10px) scale(.97);
 }
-.msg-rail:hover .msg-rail-panel,
-.msg-rail:focus-within .msg-rail-panel {
-  opacity: 1; visibility: visible;
-  transform: translateY(-50%) translateX(0);
+.msg-rail-panel::-webkit-scrollbar { width: 6px; }
+.msg-rail-panel::-webkit-scrollbar-track { background: transparent; }
+.msg-rail-panel::-webkit-scrollbar-thumb { background: var(--w-30); border-radius: 3px; }
+.msg-rail-panel::-webkit-scrollbar-thumb:hover { background: var(--w-50, var(--w-30)); }
+.msg-rail.is-open .msg-rail-panel,
+.msg-rail.is-flying .msg-rail-panel {
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transform: translateY(-50%) translateX(0) scale(1);
 }
 .msg-rail-panel-title {
   padding: 4px 8px 8px; font-size: 11.5px; color: var(--muted-3);
@@ -50,10 +70,17 @@
   text-overflow: ellipsis; white-space: nowrap;
 }
 .msg-rail-item-dash {
-  flex-shrink: 0; width: 14px; height: 2px;
+  flex-shrink: 0; width: var(--rail-w-a); height: 2px;
   border-radius: 2px; background: var(--muted-4);
+  transition: width .15s ease, background .15s ease;
 }
-.msg-rail-item.active .msg-rail-item-dash { width: 20px; background: var(--text-1); }
+/* B 档：仅面板内未选中但鼠标指向的行 */
+.msg-rail-item:hover .msg-rail-item-dash { width: var(--rail-w-b); background: var(--muted-2); }
+/* C 档：选中行（即使同时被指向也保持最长） */
+.msg-rail-item.active .msg-rail-item-dash,
+.msg-rail-item.active:hover .msg-rail-item-dash { width: var(--rail-w-c); background: var(--text-1); }
+/* 该行的行内横条正由飞入的竖列横条代替，飞行期间隐藏自身 */
+.msg-rail.is-flying .msg-rail-item.rail-dash-source .msg-rail-item-dash { opacity: 0; }
 .msg.user.flash .body { animation: msg-flash 1.2s ease-out; }
 @keyframes msg-flash {
   0%, 100% { box-shadow: none; }

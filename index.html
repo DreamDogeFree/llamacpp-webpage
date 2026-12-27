@@ -176,28 +176,42 @@
 
     <!-- 主区域 -->
     <main class="main">
-      <!-- 顶栏：导出当前对话（无文字，仅图标） -->
+      <!-- 顶栏：左侧当前对话名称 + 专家名，右侧操作按钮（仅图标） -->
       <div class="main-topbar">
-        <button class="icon-btn" id="export-conversation-btn" style="background:var(--w-07)" title="导出当前对话" aria-label="导出当前对话">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3v12"/>
-            <path d="M7 10l5 5 5-5"/>
-            <path d="M5 21h14"/>
-          </svg>
-        </button>
-        <button class="icon-btn" id="side-chat-open-btn" style="background:var(--w-07)" title="右侧临时对话" aria-label="右侧临时对话">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 5h16v11H9l-5 4z"/>
-            <path d="M8 10h8M8 13h5"/>
-          </svg>
-        </button>
-        <button class="icon-btn" id="temp-mode-btn" style="background:var(--w-07)" title="进入临时对话模式" aria-label="临时对话模式" aria-pressed="false">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/>
-            <path d="M19 12a7 7 0 1 0-3.1 5.8" stroke-linecap="round"/>
-            <path d="M19 5v4h-4"/>
-          </svg>
-        </button>
+        <div class="topbar-title hidden" id="topbar-title">
+          <button class="topbar-title-btn" id="topbar-title-btn" type="button" aria-haspopup="dialog" title="点击查看对话属性">
+            <span class="topbar-title-text" id="topbar-title-text"><span class="name-scroll" id="topbar-title-name" data-name=""></span></span>
+          </button>
+          <span class="topbar-expert" id="topbar-expert" title="当前对话专家">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="8" r="3.2"/>
+              <path d="M5.5 20a6.5 6.5 0 0 1 13 0"/>
+            </svg>
+            <span class="topbar-expert-name" id="topbar-expert-name">通用助手</span>
+          </span>
+        </div>
+        <div class="topbar-actions">
+          <button class="icon-btn" id="export-conversation-btn" style="background:var(--w-07)" title="导出当前对话" aria-label="导出当前对话">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12"/>
+              <path d="M7 10l5 5 5-5"/>
+              <path d="M5 21h14"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="side-chat-open-btn" style="background:var(--w-07)" title="右侧临时对话" aria-label="右侧临时对话">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 5h16v11H9l-5 4z"/>
+              <path d="M8 10h8M8 13h5"/>
+            </svg>
+          </button>
+          <button class="icon-btn" id="temp-mode-btn" style="background:var(--w-07)" title="进入临时对话模式" aria-label="临时对话模式" aria-pressed="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/>
+              <path d="M19 12a7 7 0 1 0-3.1 5.8" stroke-linecap="round"/>
+              <path d="M19 5v4h-4"/>
+            </svg>
+          </button>
+        </div>
       </div>
 
       <div class="hero" id="hero">
@@ -211,6 +225,8 @@
           <div class="command-panel hidden" id="command-panel" role="menu" aria-label="更多选项"></div>
           <!-- 粘贴/拖入的图片先在这里预览，确认发送后进入对话气泡 -->
           <div class="composer-images" id="composer-images"></div>
+          <!-- 当前模型不支持图片时的发送前提示（由 images.js 按能力开关） -->
+          <div class="composer-vision-warning hidden" id="composer-vision-warning" role="alert">当前模型不支持图片，无法发送；请移除图片后再试</div>
           <!-- [GEMINI-TEXT] 阶段 C 已改成自适应 textarea 并去掉 Gemini 品牌占位符 -->
           <textarea id="prompt-input" rows="1"></textarea>
           <!-- 模型选择：自定义下拉面板，选项名与 LlamaTray 托盘菜单一致 -->
@@ -317,6 +333,57 @@
               <span id="perf-status-text">等待数据…</span>
             </div>
             <div class="perf-meta" id="perf-meta">未连接到采集器</div>
+            <div class="perf-card perf-tm-card" id="perf-tm-card" style="--c:#4cc2ff">
+              <div class="perf-card-head">
+                <span class="perf-dot" style="--c:#4cc2ff"></span>
+                <span class="perf-name">生成速度</span>
+                <span class="perf-key">tok/s</span>
+                <div class="perf-tm-range" role="group" aria-label="曲线时间窗口">
+                  <button type="button" class="perf-tm-range-btn" data-tm-window="30">30秒</button>
+                  <button type="button" class="perf-tm-range-btn active" data-tm-window="60">60秒</button>
+                  <button type="button" class="perf-tm-range-btn" data-tm-window="120">2分钟</button>
+                </div>
+              </div>
+              <div class="perf-tm-chart-wrap" id="perf-tm-chart-wrap">
+                <canvas class="perf-tm-canvas" id="perf-tm-canvas"></canvas>
+                <div class="perf-tm-tooltip hidden" id="perf-tm-tooltip"></div>
+              </div>
+              <div class="perf-tm-stats">
+                <div class="perf-tm-stat"><span class="perf-tm-stat-label">当前</span><span class="perf-tm-stat-val" id="perf-tm-cur">—</span></div>
+                <div class="perf-tm-stat"><span class="perf-tm-stat-label">平均</span><span class="perf-tm-stat-val" id="perf-tm-avg">—</span></div>
+                <div class="perf-tm-stat"><span class="perf-tm-stat-label">峰值</span><span class="perf-tm-stat-val" id="perf-tm-peak">—</span></div>
+                <div class="perf-tm-stat"><span class="perf-tm-stat-label">上轮解码</span><span class="perf-tm-stat-val" id="perf-tm-last">—</span></div>
+              </div>
+            </div>
+            <div class="perf-card perf-extra-card perf-ctx-card" id="perf-ctx-card" style="margin-bottom:8px">
+              <div class="perf-card-head">
+                <span class="perf-dot" style="--c:#b45bff"></span>
+                <span class="perf-name">上下文用量</span>
+                <span class="perf-key">kv_used/n_ctx</span>
+              </div>
+              <div class="perf-ctx-body">
+                <div class="perf-ctx-ring" id="perf-ctx-ring">
+                  <svg class="perf-ctx-tube-svg" viewBox="0 0 100 100" aria-hidden="true">
+                    <g id="perf-ctx-tube-dyn"></g>
+                  </svg>
+                  <div class="perf-ctx-ring-hole" id="perf-ctx-ring-hole">
+                    <div class="ctx-liquid" id="perf-ctx-liquid">
+                      <svg class="ctx-wave w1" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true"><path id="perf-ctx-wave-1" d="M0,6 Q15,1 30,6 T60,6 Q75,1 90,6 T120,6 V12 H0 Z"/></svg>
+                      <svg class="ctx-wave w2" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true"><path id="perf-ctx-wave-2" d="M0,6 Q15,10.5 30,6 T60,6 Q75,10.5 90,6 T120,6 V12 H0 Z"/></svg>
+                    </div>
+                    <span class="perf-ctx-ring-value" id="perf-ctx-ring-value">—</span>
+                    <span class="perf-ctx-ring-cap">占窗口</span>
+                  </div>
+                </div>
+                <div class="perf-ctx-legend" id="perf-ctx-legend"></div>
+              </div>
+              <div class="perf-ctx-info">
+                <div class="perf-kv-line"><span class="perf-kv-label">已用</span><span class="perf-kv-num" id="perf-kv-used">—</span></div>
+                <div class="perf-kv-line"><span class="perf-kv-label">总量</span><span class="perf-kv-num" id="perf-kv-total">—</span></div>
+                <div class="perf-kv-line"><span class="perf-kv-label">状态</span><span class="perf-kv-num" id="perf-kv-state">—</span></div>
+              </div>
+              <div class="perf-sub" id="perf-ctx-sub">等待 /slots 数据…</div>
+            </div>
             <div class="perf-grid" id="perf-grid"></div>
             <div class="perf-extras" id="perf-extras">
               <div class="perf-card perf-extra-card" id="perf-prefill-time-card">
@@ -348,29 +415,6 @@
                   <div class="perf-bar-fill" id="perf-prefill-progress-fill" style="--c:#0ee08a"></div>
                 </div>
                 <div class="perf-sub" id="perf-prefill-progress-sub">等待 /slots 数据…</div>
-              </div>
-
-              <div class="perf-card perf-extra-card perf-ctx-card" id="perf-ctx-card">
-                <div class="perf-card-head">
-                  <span class="perf-dot" style="--c:#b45bff"></span>
-                  <span class="perf-name">上下文用量</span>
-                  <span class="perf-key">kv_used/n_ctx</span>
-                </div>
-                <div class="perf-ctx-body">
-                  <div class="perf-ctx-ring" id="perf-ctx-ring">
-                    <div class="perf-ctx-ring-hole">
-                      <span class="perf-ctx-ring-value" id="perf-ctx-ring-value">—</span>
-                      <span class="perf-ctx-ring-cap">占窗口</span>
-                    </div>
-                  </div>
-                  <div class="perf-ctx-legend" id="perf-ctx-legend"></div>
-                </div>
-                <div class="perf-ctx-info">
-                  <div class="perf-kv-line"><span class="perf-kv-label">已用</span><span class="perf-kv-num" id="perf-kv-used">—</span></div>
-                  <div class="perf-kv-line"><span class="perf-kv-label">总量</span><span class="perf-kv-num" id="perf-kv-total">—</span></div>
-                  <div class="perf-kv-line"><span class="perf-kv-label">状态</span><span class="perf-kv-num" id="perf-kv-state">—</span></div>
-                </div>
-                <div class="perf-sub" id="perf-ctx-sub">等待 /slots 数据…</div>
               </div>
             </div>
             <div class="perf-errors" id="perf-errors"></div>
@@ -501,18 +545,42 @@
   <button class="menu-item" id="regen-plain" type="button" data-regen="plain">不个性化</button>
 </div>
 
-<!-- 会话/文件夹行三点菜单：重命名、删除进回收站、置顶、解散文件夹 -->
+<!-- 顶栏标题点击后的对话属性面板：创建/修改日期、总 token 数、对话 ID（可复制）、定位对话 -->
+<div class="conv-props hidden" id="conv-props" role="dialog" aria-label="对话属性">
+  <div class="conv-props-title">对话属性</div>
+  <div class="conv-props-rows">
+    <div class="conv-props-row">
+      <span class="conv-props-key">创建日期</span>
+      <span class="conv-props-val" id="conv-props-created">—</span>
+    </div>
+    <div class="conv-props-row">
+      <span class="conv-props-key">修改日期</span>
+      <span class="conv-props-val" id="conv-props-updated">—</span>
+    </div>
+    <div class="conv-props-row">
+      <span class="conv-props-key">存储</span>
+      <span class="conv-props-val" id="conv-props-storage">—</span>
+    </div>
+    <div class="conv-props-row">
+      <span class="conv-props-key">对话 ID</span>
+      <span class="conv-props-val conv-props-id" id="conv-props-id">—</span>
+      <button class="conv-props-copy" id="conv-props-copy" type="button" title="复制对话 ID">复制</button>
+    </div>
+  </div>
+  <div class="conv-props-divider"></div>
+  <button class="menu-item conv-props-locate" id="conv-props-locate" type="button">打开对话所在的位置</button>
+</div>
+
+<!-- 会话/文件夹/文件行三点菜单：会话与文件夹为重命名/删除/置顶/解散，文件为打开文件位置/复制路径/默认程序打开 -->
 <div class="row-menu hidden" id="row-menu" role="menu" aria-label="行操作">
   <div id="row-menu-main">
     <button class="menu-item" id="row-menu-rename" type="button">重命名</button>
     <button class="menu-item" id="row-menu-delete" type="button">删除</button>
     <button class="menu-item" id="row-menu-pin" type="button">置顶</button>
     <button class="menu-item" id="row-menu-dissolve" type="button">解散文件夹</button>
-  </div>
-  <div class="row-menu-name-row hidden" id="row-menu-name-row">
-    <input id="row-menu-name-input" type="text" placeholder="名称" autocomplete="off" />
-    <button class="menu-icon-btn" id="row-menu-name-confirm" type="button" title="确定">✓</button>
-    <button class="menu-icon-btn" id="row-menu-name-cancel" type="button" title="取消">×</button>
+    <button class="menu-item" id="row-menu-open-location" type="button">打开文件位置</button>
+    <button class="menu-item" id="row-menu-copy-path" type="button">复制路径</button>
+    <button class="menu-item" id="row-menu-open-default" type="button">用默认程序打开</button>
   </div>
   <div class="row-menu-confirm hidden" id="row-menu-confirm">
     <div class="row-menu-confirm-text" id="row-menu-confirm-text"></div>

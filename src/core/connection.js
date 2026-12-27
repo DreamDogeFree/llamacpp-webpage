@@ -1,6 +1,7 @@
 import { API_BASE } from './config.js';
 import { els } from './dom.js';
-import { anyGenerating } from './store.js';
+import { emit } from './events.js';
+import { anyGenerating, state } from './store.js';
 
 /* ===== 后端连接状态：轮询网关 /health 的 model_ok，前端两处指示 ===== */
 export const CONN_CHECK_MS = 5000;
@@ -50,6 +51,12 @@ export async function checkConnection() {
         const response = await fetch(healthUrl, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
         if (!response.ok) { recordFail(); return; }
         const data = await response.json();
+        // 模型图片能力由网关探测 llama.cpp /props 得出；老网关没有该字段时为 null（未知，不拦截）
+        const vision = typeof data.vision === 'boolean' ? data.vision : null;
+        if (state.modelVision !== vision) {
+            state.modelVision = vision;
+            emit('model:vision', vision);
+        }
         // model_ok 由网关探测真实模型得出；老网关没有该字段时按"网关活着=在线"兼容。
         if (data.model_ok === false) {
             recordFail();
@@ -83,6 +90,11 @@ export function stopConnectionMonitor() {
         clearInterval(connTimer);
         connTimer = null;
     }
+}
+
+// 当前模型是否已确认不支持图片（null=未知按支持处理，不拦截）
+export function modelLacksVision() {
+    return state.modelVision === false;
 }
 
 // 发送前若确认离线，给出明确提示（不禁用发送，用户可继续编辑）。

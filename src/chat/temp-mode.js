@@ -13,6 +13,7 @@ export function makeTempConversation() {
         id: '__temp__',
         title: '临时对话',
         messages: [],
+        createdAt: Date.now(),
         updatedAt: Date.now()
     };
 }

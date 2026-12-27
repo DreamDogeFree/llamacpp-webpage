@@ -51,7 +51,7 @@ const check = (name, cond, detail = '') => {
 const server = spawn(process.execPath, ['mock-server.js'], {
   cwd: ROOT,
   // 工作区根固定为项目所在目录，文件模式图标测试才能稳定找到本项目文件夹
-  env: { ...process.env, UPSTREAM: 'mock', PORT: String(PORT), WORKSPACE_ROOT: path.dirname(ROOT), DRAFTS_SYNC: 'off' },
+  env: { ...process.env, UPSTREAM: 'mock', PORT: String(PORT), WORKSPACE_ROOT: path.dirname(ROOT), DRAFTS_SYNC: 'off', CONVERSATIONS_DIR: path.join(os.tmpdir(), 'llama-smoke-conversations-' + PORT) },
   stdio: 'ignore',
 });
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llama-smoke-'));
@@ -82,8 +82,17 @@ async function waitFor(fn, tries = 80, interval = 250) {
 }
 
 try {
-  const serverUp = await waitFor(async () => (await fetch(PAGE_URL + 'health')).ok);
-  if (!serverUp) throw new Error('mock-server 未能在端口 ' + PORT + ' 启动');
+  // 防止端口已被用户真实网关（或其他进程）占用时，静默连到非 mock 后端跑测试
+  const occupied = await fetch(PAGE_URL + 'health').then(r => r.json()).catch(() => null);
+  if (occupied && occupied.mode !== 'mock') {
+    throw new Error('端口 ' + PORT + ' 已被非 mock 服务占用（mode=' + occupied.mode + '）。请换端口运行，例如 SMOKE_PORT=8095 npm run test:smoke');
+  }
+  const serverUp = await waitFor(async () => {
+    if (server.exitCode !== null) throw new Error('mock-server 子进程提前退出（code=' + server.exitCode + '），端口可能被占用');
+    const h = await (await fetch(PAGE_URL + 'health')).json();
+    return h && h.mode === 'mock';
+  });
+  if (!serverUp) throw new Error('mock-server 未能在端口 ' + PORT + ' 以 mock 模式启动');
 
   browser = spawn(BROWSER, [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
@@ -813,6 +822,303 @@ try {
   check('假工具调用不在主界面显示工具标签（无 ⚙️ 条目，正文正常）',
     fakeTool.hintCount === 0 && fakeTool.hasGear === false && fakeTool.hasPoem === true && fakeTool.hasWriteFileLabel === false,
     JSON.stringify(fakeTool));
+
+  // ---- 15. 性能监控：任务管理器风格生成速度曲线 ----
+  await evaluate(`(async () => {
+    const files = await import('/src/sidebar/files.js');
+    files.setFilePreviewOpen(true);
+    document.getElementById('sidebar-tab-perf').click();
+  })()`);
+  await sleep(1800);
+  const tmLive = await evaluate(`(() => {
+    const card = document.getElementById('perf-tm-card');
+    const cv = document.getElementById('perf-tm-canvas');
+    const grid = document.getElementById('perf-grid');
+    const ctxCard = document.getElementById('perf-ctx-card');
+    return {
+      exists: !!card,
+      // 面板顺序：生成速度曲线 → 上下文用量 → 动态指标网格
+      outsideGrid: !!card && card.parentElement.id === 'perf-panel'
+        && card.nextElementSibling === ctxCard && !!ctxCard && ctxCard.nextElementSibling === grid,
+      tabOpen: !document.getElementById('file-sidebar-content-perf').classList.contains('hidden'),
+      canvasW: cv ? cv.width : 0,
+      cur: document.getElementById('perf-tm-cur')?.textContent || '',
+    };
+  })()`);
+  check('生成速度曲线卡下方紧接上下文用量卡、再下方是 perf-grid，且打开性能标签即开始采集',
+    tmLive.exists && tmLive.outsideGrid && tmLive.tabOpen && tmLive.canvasW > 0 && tmLive.cur !== '—',
+    JSON.stringify(tmLive));
+
+  const ctxGlass = await evaluate(`(async () => {
+    const m = await import('/src/sidebar/perf.js');
+    m.renderPerfExtras();
+    const card = document.getElementById('perf-ctx-card');
+    const segs = card.querySelectorAll('.ctx-tube-seg').length;
+    const liquid = document.getElementById('perf-ctx-liquid');
+    const h1 = parseFloat(liquid.style.height) || 0;
+    const lightBefore = card.classList.contains('is-light');
+    document.documentElement.style.setProperty('--text-1', '#1B2230');
+    m.renderPerfExtras();
+    const lightOn = card.classList.contains('is-light');
+    const capColorInLight = getComputedStyle(card.querySelector('.perf-ctx-ring-cap')).color;
+    document.documentElement.style.removeProperty('--text-1');
+    m.renderPerfExtras();
+    const lightAfter = card.classList.contains('is-light');
+    return { segs, h1, lightBefore, lightOn, lightAfter, capColorInLight, ringVal: document.getElementById('perf-ctx-ring-value').textContent };
+  })()`);
+  check('上下文玻璃管圆环与内孔液体正常渲染，浅底主题自动切换 is-light 样式',
+    ctxGlass.segs >= 7 && ctxGlass.h1 > 0 && ctxGlass.lightBefore === false && ctxGlass.lightOn === true && ctxGlass.lightAfter === false && ctxGlass.ringVal.endsWith('%'),
+    JSON.stringify(ctxGlass));
+
+  const tmSynth = await evaluate(`(async () => {
+    const m = await import('/src/sidebar/perf.js');
+    m.stopPerfPolling(); // 停掉后台轮询与定时重绘，保证下面的合成序列结果确定
+    m.resetPerfTmSamples();
+    const now = Date.now() / 1000;
+    // 60 个样本：tps 从 10 递增到 69（步长 1），便于精确核对当前/峰值/平均
+    const data = [];
+    for (let i = 0; i < 60; i++) {
+      data.push({ t: now - (59 - i), busy: 1, slots: 1, tps: 10 + i, gen_total: i * 10, gpu_used: 7000, gpu_total: 8151 });
+    }
+    m.renderPerfData(data);
+    await new Promise(r => setTimeout(r, 120));
+    const cur = document.getElementById('perf-tm-cur').textContent;
+    const peak = document.getElementById('perf-tm-peak').textContent;
+    const avg = document.getElementById('perf-tm-avg').textContent;
+    const cv = document.getElementById('perf-tm-canvas');
+    const ctx = cv.getContext('2d');
+    const px = ctx.getImageData(0, 0, cv.width, cv.height).data;
+    let painted = 0;
+    let bluePx = 0;
+    let greenPx = 0;
+    let yellowPx = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      if (px[i + 3] === 0) continue;
+      painted++;
+      const r = px[i], g = px[i + 1], b = px[i + 2];
+      if (b > 180 && r < 80) bluePx++;
+      if (g > 165 && r < 90 && b < 130) greenPx++;
+      if (r > 200 && g > 180 && b < 120) yellowPx++;
+    }
+
+    // 悬停十字准星：移到图表中央应出现 tooltip
+    const wrap = document.getElementById('perf-tm-chart-wrap');
+    const rect = wrap.getBoundingClientRect();
+    cv.dispatchEvent(new MouseEvent('mousemove', { clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5, bubbles: true }));
+    const tipVisible = !document.getElementById('perf-tm-tooltip').classList.contains('hidden');
+    const tipText = document.getElementById('perf-tm-tooltip').textContent;
+    cv.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+    const tipHiddenAfterLeave = document.getElementById('perf-tm-tooltip').classList.contains('hidden');
+
+    // 切换 30 秒窗口
+    document.querySelector('.perf-tm-range-btn[data-tm-window="30"]').click();
+    const active30 = document.querySelector('.perf-tm-range-btn[data-tm-window="30"]').classList.contains('active')
+      && m.perfState.tmWindowSec === 30;
+    document.querySelector('.perf-tm-range-btn[data-tm-window="60"]').click();
+
+    // 上轮解码速度：优先 predicted_per_second，缺失时用 predicted_n / predicted_ms
+    m.perfCaptureTimings({ prompt_ms: 500, predicted_n: 150, predicted_ms: 3000 });
+    const lastFallback = document.getElementById('perf-tm-last').textContent;
+    m.perfCaptureTimings({ prompt_ms: 500, predicted_ms: 3000, predicted_per_second: 62.5 });
+    const lastDirect = document.getElementById('perf-tm-last').textContent;
+
+    // 空闲（全 0 序列）时不画贴底蓝线和亮点
+    const idleData = [];
+    for (let i = 0; i < 60; i++) {
+      idleData.push({ t: now - (59 - i), busy: 0, slots: 1, tps: 0, gen_total: 0, gpu_used: 7000, gpu_total: 8151 });
+    }
+    m.renderPerfData(idleData);
+    m.drawPerfTmChart();
+    const idlePx = ctx.getImageData(0, 0, cv.width, cv.height).data;
+    let blueStrokePx = 0;
+    for (let i = 0; i < idlePx.length; i += 4) {
+      if (idlePx[i + 3] > 100 && idlePx[i + 2] > 180 && idlePx[i + 1] > 140 && idlePx[i] < 100) blueStrokePx++;
+    }
+    const idleCur = document.getElementById('perf-tm-cur').textContent;
+
+    // 非零 <-> 零点连线与面积闭合验证：两段波峰中间夹一段全 0 空闲区
+    m.resetPerfTmSamples();
+    const nowW = Date.now() / 1000;
+    const waveData = [];
+    for (let i = 80; i >= 0; i--) {
+      const age = i * 0.5; // 40s 前 ~ 现在
+      let v = 0;
+      if (age >= 20 && age <= 30) v = 50;
+      else if (age >= 4 && age <= 12) v = 60;
+      waveData.push({ t: nowW - age, busy: v > 0 ? 1 : 0, slots: 1, tps: v, gen_total: 100, gpu_used: 7000, gpu_total: 8151 });
+    }
+    m.renderPerfData(waveData);
+    const drawNow = Date.now() / 1000;
+    m.drawPerfTmChart();
+    const cssW = wrap.clientWidth, cssH = wrap.clientHeight;
+    const dprX = cv.width / cssW, dprY = cv.height / cssH;
+    const leftPx = 38 * dprX, rightPx = (cssW - 8) * dprX, bottomPx = (cssH - 22) * dprY, topPx = 12 * dprY;
+    const win = m.perfState.tmWindowSec;
+    const alphaAt = (age, v) => {
+      const yMaxNow = m.perfState.tmScaleMax;
+      const xCss = leftPx + (((drawNow - age) - (drawNow - win)) / win) * (rightPx - leftPx);
+      const yCss = bottomPx - (Math.min(yMaxNow, Math.max(0, v)) / yMaxNow) * (bottomPx - topPx);
+      return ctx.getImageData(Math.round(xCss), Math.round(yCss), 1, 1).data[3];
+    };
+    const fallSlopeAlpha = alphaAt(19.75, 25);   // 非零(20s前,50) -> 零(19.5s前,0) 中点
+    const riseSlopeAlpha = alphaAt(12.25, 30);   // 零(12.5s前,0) -> 非零(12s前,60) 中点
+    const idleBaseAlpha1 = alphaAt(15.5, 1.2);   // 全 0 区间内部靠近横轴处
+    const idleBaseAlpha2 = alphaAt(16.5, 2.5);
+    const areaClosedAlpha = alphaAt(19.6, 3);    // 回落斜坡下方与横轴围成的面积内部
+
+    // 左边界窗外多个高低交替采样点不得挤压堆叠在同一竖线上
+    m.resetPerfTmSamples();
+    const tNowEdge = Date.now() / 1000;
+    const winW = m.perfState.tmWindowSec;
+    const edgeData = [];
+    let idx = 0;
+    for (let age = winW + 3; age >= 0; age -= 0.25, idx++) {
+      const v = age > winW ? (idx % 2 === 0 ? 78 : 4) : 22;
+      edgeData.push({ t: tNowEdge - age, busy: 1, slots: 1, tps: v, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
+    }
+    m.renderPerfData(edgeData);
+    m.drawPerfTmChart();
+    const colX = Math.round((38 + 2.2) * dprX);
+    const yStartPx = Math.max(0, Math.round(topPx));
+    const yEndPx = Math.min(cv.height, Math.round(bottomPx) + 1);
+    const colPx = ctx.getImageData(colX, 0, 1, cv.height).data;
+    let minY = Infinity, maxY = -1;
+    for (let y = yStartPx; y < yEndPx; y++) {
+      // alpha > 150 只匹配不透明折线描边，排除低透明面积填充（alpha 约 13~68）
+      if (colPx[y * 4 + 3] > 150) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    const edgeSpanCss = maxY >= 0 ? (maxY - minY) / dprY : 0;
+
+    // 跨无采样空档桥接：age 30~12 之间完全没有采样点（模拟切后台），中间应有桥接线和连续面积
+    m.resetPerfTmSamples();
+    const nowB = Date.now() / 1000;
+    const bridgeData = [];
+    for (let age = 50; age >= 30; age -= 0.5) bridgeData.push({ t: nowB - age, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
+    for (let age = 12; age >= 0; age -= 0.5) bridgeData.push({ t: nowB - age, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
+    m.renderPerfData(bridgeData);
+    m.drawPerfTmChart();
+    const bridgeAreaAlpha = alphaAt(21, 14);
+    // 细线描边宽度 2.2px，取中点周围 9x9 邻域最大 alpha 避免抗锯齿亚像素偏差（断层岛中此处应为 0）
+    const bxCss = leftPx + (((drawNow - 21) - (drawNow - win)) / win) * (rightPx - leftPx);
+    const byCss = bottomPx - (40 / m.perfState.tmScaleMax) * (bottomPx - topPx);
+    const patchSize = Math.max(5, Math.round(9 * dprX));
+    const patch = ctx.getImageData(Math.round(bxCss) - Math.floor(patchSize / 2), Math.round(byCss) - Math.floor(patchSize / 2), patchSize, patchSize).data;
+    let bridgeLineAlpha = 0;
+    for (let i = 3; i < patch.length; i += 4) if (patch[i] > bridgeLineAlpha) bridgeLineAlpha = patch[i];
+
+    // 后台轻量采样：切到别的侧栏标签（全量轮询停、后台 TPS 采样仍在推进 perfState.latest）
+    document.getElementById('sidebar-tab-buddy').click();
+    await new Promise(r => setTimeout(r, 120));
+    const fullStoppedInBg = m.perfState.running === false;
+    const tBeforeBg = m.perfState.latest ? m.perfState.latest.t : 0;
+    await new Promise(r => setTimeout(r, 1400));
+    const tAfterBg = m.perfState.latest ? m.perfState.latest.t : 0;
+    document.getElementById('sidebar-tab-perf').click();
+
+    return { cur, peak, avg, painted, bluePx, greenPx, yellowPx, tipVisible, tipText, tipHiddenAfterLeave, active30, lastFallback, lastDirect, idleCur, blueStrokePx,
+      fallSlopeAlpha, riseSlopeAlpha, idleBaseAlpha1, idleBaseAlpha2, areaClosedAlpha, edgeSpanCss,
+      bridgeLineAlpha, bridgeAreaAlpha, fullStoppedInBg, bgAdvanced: tAfterBg > tBeforeBg };
+  })()`);
+  check('曲线当前/峰值/平均值正确且画布有实际像素绘制',
+    tmSynth.cur === '69.0' && tmSynth.peak === '69.0' && Number(tmSynth.avg) > 30 && tmSynth.painted > 500,
+    JSON.stringify(tmSynth));
+  check('速率色带生效：曲线同时呈现低速蓝、中速绿、高速黄色段',
+    tmSynth.bluePx > 20 && tmSynth.greenPx > 20 && tmSynth.yellowPx > 20,
+    JSON.stringify({ bluePx: tmSynth.bluePx, greenPx: tmSynth.greenPx, yellowPx: tmSynth.yellowPx }));
+  check('空闲（tps 全为 0）时不绘制贴底蓝线与右端亮点',
+    tmSynth.idleCur === '0.0' && tmSynth.blueStrokePx === 0,
+    JSON.stringify({ idleCur: tmSynth.idleCur, blueStrokePx: tmSynth.blueStrokePx }));
+  check('非零点与相邻零点有连线使面积闭合到横轴，同时零点之间不画贴底蓝线',
+    tmSynth.fallSlopeAlpha > 120 && tmSynth.riseSlopeAlpha > 120
+      && tmSynth.idleBaseAlpha1 === 0 && tmSynth.idleBaseAlpha2 === 0
+      && tmSynth.areaClosedAlpha > 0,
+    JSON.stringify({ fall: tmSynth.fallSlopeAlpha, rise: tmSynth.riseSlopeAlpha, idleBase: [tmSynth.idleBaseAlpha1, tmSynth.idleBaseAlpha2], area: tmSynth.areaClosedAlpha }));
+  check('曲线滚动至左边界时窗外采样点不堆叠成竖条',
+    tmSynth.edgeSpanCss > 0 && tmSynth.edgeSpanCss < 25,
+    JSON.stringify({ edgeSpanCss: tmSynth.edgeSpanCss }));
+  check('切后台产生的无采样空档画桥接线并连续闭合面积，不再形成垂直断层',
+    tmSynth.bridgeLineAlpha > 150 && tmSynth.bridgeAreaAlpha > 5,
+    JSON.stringify({ bridgeLineAlpha: tmSynth.bridgeLineAlpha, bridgeAreaAlpha: tmSynth.bridgeAreaAlpha }));
+  check('离开性能标签后停止全量轮询但后台轻量采集仍持续推进 TPS 数据',
+    tmSynth.fullStoppedInBg && tmSynth.bgAdvanced,
+    JSON.stringify({ fullStoppedInBg: tmSynth.fullStoppedInBg, bgAdvanced: tmSynth.bgAdvanced }));
+  check('曲线悬停显示十字准星读数、离开隐藏，30秒窗口可切换',
+    tmSynth.tipVisible && tmSynth.tipText.includes('tok/s') && tmSynth.tipHiddenAfterLeave && tmSynth.active30,
+    JSON.stringify({ tip: tmSynth.tipText, active30: tmSynth.active30 }));
+  check('上轮解码速度同时兼容 predicted_per_second 与 predicted_n/predicted_ms 折算',
+    tmSynth.lastFallback === '50.0' && tmSynth.lastDirect === '62.5',
+    JSON.stringify({ fallback: tmSynth.lastFallback, direct: tmSynth.lastDirect }));
+
+  // ---- 模型不支持图片：发送前提示并拦截（不发送、不产生上游报错）----
+  const visionHealth = await (await fetch(PAGE_URL + 'health')).json();
+  check('mock 网关 /health 上报模型图片能力 vision', visionHealth.vision === true, JSON.stringify({ vision: visionHealth.vision }));
+  await fetch(PAGE_URL + 'mock/vision', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ vision: false }) });
+  // 贴一张 1x1 PNG 到输入框并输入文字（直接走 addComposerImages，等同粘贴/拖入）
+  await evaluate(`(async () => {
+    const bin = atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const file = new File([bytes], 'tiny.png', { type: 'image/png' });
+    const images = await import('/src/chat/images.js');
+    await images.addComposerImages([file]);
+    const ta = document.getElementById('prompt-input');
+    ta.value = '带图消息';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    return 1;
+  })()`);
+  // 等待连接轮询（5s）拿到 vision:false 并刷新提示
+  const visionWarnShown = await waitFor(async () => evaluate(`(() => {
+    const w = document.getElementById('composer-vision-warning');
+    return !!w && !w.classList.contains('hidden');
+  })()`), 60, 250);
+  const beforeSend = await evaluate(`document.querySelectorAll('.msg.user').length`);
+  const visionBlocked = await evaluate(`(() => {
+    const ta = document.getElementById('prompt-input');
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    const w = document.getElementById('composer-vision-warning');
+    return {
+      warnVisible: !w.classList.contains('hidden'),
+      warnText: w.textContent,
+      pulsing: w.classList.contains('pulse'),
+      unsupported: document.getElementById('composer-images').classList.contains('unsupported'),
+      thumbs: document.querySelectorAll('#composer-images .image-thumb').length,
+      inputValue: ta.value
+    };
+  })()`);
+  await sleep(700);
+  const afterBlocked = await evaluate(`({ userMsgs: document.querySelectorAll('.msg.user').length, generating: !document.getElementById('stop-btn').classList.contains('hidden') })`);
+  check('模型不支持图片时贴图即显示发送前提示并标红缩略图',
+    visionWarnShown && visionBlocked.warnVisible && visionBlocked.warnText.includes('不支持图片') && visionBlocked.unsupported && visionBlocked.thumbs === 1,
+    JSON.stringify(visionBlocked));
+  check('模型不支持图片时按回车被拦截：不发送、不进入生成、输入保留',
+    visionBlocked.pulsing && afterBlocked.userMsgs === beforeSend && !afterBlocked.generating && visionBlocked.inputValue === '带图消息',
+    JSON.stringify({ beforeSend, ...afterBlocked, inputValue: visionBlocked.inputValue }));
+  // 恢复模型支持图片后提示消失，同一消息可正常发送
+  await fetch(PAGE_URL + 'mock/vision', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ vision: true }) });
+  const visionWarnHidden = await waitFor(async () => evaluate(`(() => {
+    const w = document.getElementById('composer-vision-warning');
+    return !!w && w.classList.contains('hidden') && !document.getElementById('composer-images').classList.contains('unsupported');
+  })()`), 60, 250);
+  check('模型恢复支持图片后发送前提示自动消失', visionWarnHidden === true);
+  await evaluate(`(() => {
+    document.getElementById('prompt-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  })()`);
+  const sentWithImage = await waitFor(async () => evaluate(`document.querySelectorAll('.msg.user').length === ${beforeSend + 1} && document.querySelectorAll('#composer-images .image-thumb').length === 0`), 40, 250);
+  const repliedWithImage = await waitFor(async () => evaluate(`(() => {
+    const msgs = document.querySelectorAll('.msg.assistant');
+    const last = msgs[msgs.length - 1];
+    return !!last && last.textContent.trim().length > 0 && document.getElementById('stop-btn').classList.contains('hidden');
+  })()`), 160, 250);
+  check('模型支持图片后同一消息可正常发送并收到回答', sentWithImage && repliedWithImage, JSON.stringify({ sentWithImage, repliedWithImage }));
+
+  await evaluate(`(async () => {
+    const files = await import('/src/sidebar/files.js');
+    document.getElementById('sidebar-tab-file').click();
+    files.setFilePreviewOpen(false);
+  })()`);
 
   console.log('\n=== ERRORS (' + errors.length + ') ===');
   for (const e of errors) console.log(e);

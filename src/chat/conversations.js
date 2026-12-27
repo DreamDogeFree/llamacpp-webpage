@@ -3,7 +3,7 @@ import { exitTempMode, makeTempConversation } from './temp-mode.js';
 import { autosizeInput, enterChatLayout, enterEmptyLayout, updateButtons } from './view.js';
 import { els } from '../core/dom.js';
 import { emit } from '../core/events.js';
-import { currentViewConvId, saveConversations, saveFolders, saveUiState, state } from '../core/store.js';
+import { currentViewConvId, saveConversations, saveFolders, saveToolLogs, saveUiState, state } from '../core/store.js';
 import { makeId } from '../core/utils.js';
 import { resetChatMode, syncModeSwitch } from '../features/mode-switch.js';
 import { exitFilesMode } from '../sidebar/preview.js';
@@ -13,6 +13,31 @@ export function ensureMessageIds(conv) {
     for (const message of conv.messages) {
         if (!message.id) message.id = makeId();
     }
+}
+
+// 从系统时间字符串「YYYY-MM-DD HH:MM:SS 星期X」解析时间戳（本地时区），解析失败返回 0
+function parseMessageTime(text) {
+    const matched = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(String(text || ''));
+    if (!matched) return 0;
+    return new Date(
+        Number(matched[1]), Number(matched[2]) - 1, Number(matched[3]),
+        Number(matched[4]), Number(matched[5]), Number(matched[6])
+    ).getTime();
+}
+
+// 旧会话没有 createdAt：用第一条带时间戳的消息时间兜底，再退到 updatedAt / 当前时间
+export function ensureConversationCreatedAt(conv) {
+    if (!conv || typeof conv !== 'object') return;
+    if (Number.isFinite(conv.createdAt) && conv.createdAt > 0) return;
+    let earliest = 0;
+    if (Array.isArray(conv.messages)) {
+        for (const message of conv.messages) {
+            if (!message || typeof message.time !== 'string') continue;
+            const ts = parseMessageTime(message.time);
+            if (ts && (!earliest || ts < earliest)) earliest = ts;
+        }
+    }
+    conv.createdAt = earliest || (Number.isFinite(conv.updatedAt) && conv.updatedAt > 0 ? conv.updatedAt : Date.now());
 }
 
 
@@ -34,6 +59,7 @@ export function ensureConversation() {
         folderId: state.viewMode === 'grouped' && state.activeFolderId !== 'none'
             ? state.activeFolderId
             : null,
+        createdAt: Date.now(),
         updatedAt: Date.now()
     };
     state.conversations.push(conv);
@@ -109,6 +135,56 @@ export function switchConversation(id) {
     }
     // 切回来时更新停止按钮（若该会话仍在后台生成，应能点停止）
     updateButtons();
+}
+
+// 从某条助手消息分支出新会话：新会话 = 原会话历史截断到该消息（含）为止的快照。
+// 标题为「原标题-x」（x 从 1 起递增，避开已存在的同名分支）；原会话保持不变。
+export function branchConversation(index) {
+    if (state.tempMode) return null;
+    const conv = getActiveConversation();
+    if (!conv || !Array.isArray(conv.messages)) return null;
+    if (!Number.isInteger(index) || index < 0 || index >= conv.messages.length) return null;
+    // 只允许从模型（助手）气泡分支
+    if (conv.messages[index].role !== 'assistant') return null;
+
+    const baseTitle = String(conv.title || '新对话').trim() || '新对话';
+    const escaped = baseTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp('^' + escaped + '-(\\d+)$');
+    let maxSuffix = 0;
+    for (const item of state.conversations) {
+        if (!item || typeof item.title !== 'string') continue;
+        const matched = pattern.exec(item.title.trim());
+        if (matched) maxSuffix = Math.max(maxSuffix, Number(matched[1]));
+    }
+
+    // 深拷贝快照并重新分配消息 id，避免与源会话的消息 id 重复
+    const messages = conv.messages.slice(0, index + 1).map(message => {
+        const copy = JSON.parse(JSON.stringify(message));
+        copy.id = makeId();
+        return copy;
+    });
+
+    const branch = {
+        id: makeId(),
+        title: baseTitle + '-' + (maxSuffix + 1),
+        messages,
+        expertId: conv.expertId || 'general',
+        chatMode: conv.chatMode === 'chat' ? 'chat' : 'work',
+        folderId: conv.folderId || null,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+    };
+    state.conversations.push(branch);
+    saveConversations();
+
+    // 工具日志跟着历史一起复制，分支里旧消息的工具调用仍可查看
+    if (Array.isArray(state.toolLogs[conv.id]) && state.toolLogs[conv.id].length) {
+        state.toolLogs[branch.id] = JSON.parse(JSON.stringify(state.toolLogs[conv.id]));
+        saveToolLogs();
+    }
+
+    switchConversation(branch.id);
+    return branch;
 }
 
 export function newChat() {

@@ -4,9 +4,11 @@
  * sidebar（左侧工作区与右侧边栏各面板）、features（设置/主题/模型等入口）。
  */
 
-import { ensureMessageIds } from './chat/conversations.js';
+import { ensureConversationCreatedAt, ensureMessageIds } from './chat/conversations.js';
 import { initImageLightbox, initImagePaste, initImagePicker, renderPendingImages } from './chat/images.js';
 import { renderMessages } from './chat/messages.js';
+import { initConversationFiles } from './chat/conversation-files.js';
+import { initTopbarTitle } from './chat/topbar.js';
 import { migrateLegacyWebpImages } from './chat/payload.js';
 import { initSoftReload } from './features/soft-reload.js';
 import { initSelectionMenu } from './chat/quote.js';
@@ -58,8 +60,14 @@ export function init() {
     if (state.activeId && !state.conversations.some(conv => conv.id === state.activeId)) {
         state.activeId = null;
     }
-    for (const conv of state.conversations) ensureMessageIds(conv);
-    if (state.tempConversation) ensureMessageIds(state.tempConversation);
+    for (const conv of state.conversations) {
+        ensureMessageIds(conv);
+        ensureConversationCreatedAt(conv);
+    }
+    if (state.tempConversation) {
+        ensureMessageIds(state.tempConversation);
+        ensureConversationCreatedAt(state.tempConversation);
+    }
     saveConversations();
 
     // 兼容旧数据：把历史 WebP 图片异步转成 llama.cpp 可解码的 JPEG；完成后重渲染一次。
@@ -119,6 +127,8 @@ export function init() {
     initTempMode();
     initMessageRail();
     initExportButton();
+    initTopbarTitle();
+    initConversationFiles();
     initRowMenu();
     initImageLightbox();
     initImagePicker();

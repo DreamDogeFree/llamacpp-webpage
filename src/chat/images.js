@@ -1,6 +1,8 @@
 import { autosizeInput } from './view.js';
 import { MAX_IMAGES_PER_MESSAGE } from '../core/config.js';
+import { modelLacksVision } from '../core/connection.js';
 import { els } from '../core/dom.js';
+import { on } from '../core/events.js';
 import { state } from '../core/store.js';
 import { makeId } from '../core/utils.js';
 
@@ -165,6 +167,23 @@ export function initImageLightbox() {
     });
 }
 
+// 当前模型不支持图片且已贴图时，在输入框内显示发送前提示并把缩略图标红
+export function renderVisionWarning() {
+    const blocked = state.pendingImages.length > 0 && modelLacksVision();
+    if (els.composerVisionWarning) els.composerVisionWarning.classList.toggle('hidden', !blocked);
+    if (els.composerImages) els.composerImages.classList.toggle('unsupported', blocked);
+}
+
+// 按回车被拦截时抖动提示条，明确告知为什么发不出去
+export function pulseVisionWarning() {
+    renderVisionWarning();
+    const el = els.composerVisionWarning;
+    if (!el || el.classList.contains('hidden')) return;
+    el.classList.remove('pulse');
+    void el.offsetWidth;
+    el.classList.add('pulse');
+}
+
 export function renderPendingImages() {
     if (!els.composerImages) return;
     els.composerImages.innerHTML = '';
@@ -175,6 +194,7 @@ export function renderPendingImages() {
             renderPendingImages();
         }));
     });
+    renderVisionWarning();
     autosizeInput();
 }
 
@@ -229,3 +249,6 @@ export function initImagePaste() {
         await addComposerImages(files);
     });
 }
+
+// 网关 /health 上报的图片能力变化时，刷新输入框内的提示（如切换了模型）
+on('model:vision', renderVisionWarning);

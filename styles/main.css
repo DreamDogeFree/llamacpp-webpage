@@ -11,8 +11,54 @@
 }
 
 .main-topbar {
-  display: flex; justify-content: flex-end; gap: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
   padding: 16px 24px;
+}
+.topbar-actions { display: flex; gap: 10px; flex: none; margin-left: auto; }
+
+/* 顶栏左侧：当前对话名称（仅标题可点击，打开对话属性）+ 该对话绑定的专家名 */
+.topbar-title { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 0 1 auto; }
+.topbar-title-btn {
+  display: flex; align-items: center; min-width: 0;
+  padding: 5px 8px; margin: -5px -8px;
+  border: 0; border-radius: 10px; background: transparent;
+  font: inherit; color: inherit; cursor: pointer;
+  transition: background .14s ease;
+}
+.topbar-title-btn:hover { background: var(--w-06); }
+.topbar-title-btn:focus-visible { outline: 2px solid var(--focus-ring, rgba(120, 140, 255, .55)); outline-offset: 2px; }
+.topbar-title-text {
+  min-width: 0; max-width: min(25vw, 266px);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 15px; font-weight: 600; letter-spacing: .2px; line-height: 1.4;
+  color: var(--text-1);
+}
+/* 长标题悬停无缝循环滚动（与侧栏同一套跑马灯动画；.marquee = 被截断或字数超阈值） */
+.topbar-title-btn:hover .topbar-title-text.marquee { text-overflow: clip; }
+.topbar-title-btn:hover .topbar-title-text.marquee .name-scroll {
+  padding-right: 2em;
+  animation: name-marquee var(--marquee-duration, 8s) linear infinite;
+}
+.topbar-title-btn:hover .topbar-title-text.marquee .name-scroll::after {
+  content: attr(data-name);
+  display: inline-block;
+  padding-left: 2em;
+  white-space: nowrap;
+}
+.topbar-expert {
+  flex: none;
+  display: inline-flex; align-items: center; gap: 5px;
+  max-width: 240px;
+  padding: 3px 10px 3px 8px; border-radius: 999px;
+  font-size: 12px; line-height: 1.5; font-weight: 500; white-space: nowrap;
+  color: var(--accent-3);
+  background: var(--indigo-25, rgba(99, 102, 241, .25));
+  border: 1px solid var(--indigo-line-soft, rgba(165, 180, 252, .25));
+}
+.topbar-expert svg { width: 13px; height: 13px; flex: none; opacity: .9; }
+.topbar-expert-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (prefers-reduced-motion: reduce) {
+  .topbar-title-btn:hover .topbar-title-text.marquee .name-scroll { animation: none; }
 }
 /* ===== 临时对话模式：右上角开关 + 专属铅灰金属背景 ===== */
 
@@ -198,6 +244,28 @@ html.temp-mode[data-theme] .prompt-box {
   overflow-x: auto;
 }
 .composer-images.has-images { display: flex; }
+/* 当前模型不支持图片：发送前提示条 + 缩略图标红 + 被回车拦截时抖动 */
+.composer-vision-warning {
+  order: -1;
+  flex-basis: 100%;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(239, 71, 111, .38);
+  background: rgba(239, 71, 111, .10);
+  color: #ff8a8a;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.composer-vision-warning.pulse { animation: composer-vision-shake .3s ease; }
+@keyframes composer-vision-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-4px); }
+  75% { transform: translateX(4px); }
+}
+.composer-images.unsupported .image-thumb {
+  border-color: rgba(239, 71, 111, .75);
+  box-shadow: 0 0 0 1px rgba(239, 71, 111, .35);
+}
 .image-thumb {
   position: relative; flex-shrink: 0;
   width: 52px; height: 52px;
@@ -364,6 +432,7 @@ html.temp-mode[data-theme] .prompt-box {
     border-radius: 20px;
   }
   .composer-images { order: -2; }
+  .composer-vision-warning { order: -2; }
   .prompt-box textarea {
     order: -1;
     flex: 1 0 100%;
