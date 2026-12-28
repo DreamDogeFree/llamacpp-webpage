@@ -304,7 +304,6 @@ export function renderPerfIdle(text) {
  * 数据来源与「生成速度」卡片一致（/api/perf/metrics 的 tps 序列），额外在客户端保留最近 300s 点，
  * 使 2 分钟窗口也能完整回看；X 轴按真实时间戳映射并每 250ms 重绘，曲线平滑从右向左滚动。
  */
-const TM_COLOR_RGB = '76, 194, 255';
 // 速度色带（按曲线在纵轴上的相对高度 0~1 取色）：深蓝 → 浅蓝 → 蓝绿 → 绿 → 黄绿 → 黄 → 橙
 const TM_STOPS = [
     { r: 0.00, hex: '#1d4ed8', rgb: [29, 78, 216] },   // 深蓝
@@ -317,6 +316,11 @@ const TM_STOPS = [
     { r: 1.00, hex: '#ea580c', rgb: [234, 88, 12] }    // 深橙（顶部封顶色）
 ];
 const TM_KEEP_SEC = 600; // 客户端保留最近 10 分钟速度采样，切走几分钟回来仍能看满 2 分钟窗口
+// 只桥接轮询抖动/单次超时级别的短空档（≤5s）。浏览器把后台标签页的定时器节流到 60s 甚至更久时，
+// 中间确实没有采样点，强行连线会把两端旧值拉成一条并不存在的斜坡，因此超过阈值必须断开。
+const TM_BRIDGE_MAX_GAP = 5;
+// 段首/段尾与横轴的斜向衔接宽度（约一个采样间隔）：任务管理器式斜升/斜降，而不是垂直切落到横轴
+const TM_EDGE_SLOPE_SEC = 0.5;
 
 // 按相对高度插值出该点的颜色（用于右端亮点、孤立点与悬停高亮点）
 function tmColorAtRatio(ratio) {
@@ -343,7 +347,8 @@ function tmLineGradient(ctx, top, bottom) {
 function tmAreaGradient(ctx, top, bottom) {
     const grad = ctx.createLinearGradient(0, bottom, 0, top);
     for (const s of TM_STOPS) {
-        const alpha = (0.05 + s.r * 0.22).toFixed(3);
+        // 半透但不至于看不见：底部 22% -> 顶部 50% 不透明度，随色带高度保持同色过渡
+        const alpha = (0.22 + s.r * 0.28).toFixed(3);
         grad.addColorStop(s.r, `rgba(${s.rgb[0]}, ${s.rgb[1]}, ${s.rgb[2]}, ${alpha})`);
     }
     return grad;
@@ -351,6 +356,7 @@ function tmAreaGradient(ctx, top, bottom) {
 const tmPoints = new Map(); // key: Math.round(t * 1000) -> { t, v }
 let tmTimer = null;
 let tmHoverT = null;
+let tmPinnedT = null;       // 点击固定的十字准星（鼠标离开后仍保留；滚出时间窗自动清除）
 let tmLastLayout = null;    // { left, right, top, bottom, width, tStart, win, yMax } 供悬停命中换算
 
 function renderTmLastSpeed() {
@@ -362,21 +368,46 @@ function renderTmLastSpeed() {
 export function resetPerfTmSamples() {
     tmPoints.clear();
     tmHoverT = null;
+    tmPinnedT = null;
     drawPerfTmChart();
 }
 
 function tmNiceCeil(value) {
     if (!(value > 0)) return 20;
-    const pow = Math.pow(10, Math.floor(Math.log10(value)));
-    const n = value / pow;
-    const steps = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
-    const mult = steps.find(s => n <= s + 1e-9) || 10;
-    return mult * pow;
+    // 取 4 的倍数：4 等分后的纵轴刻度值都是整数（如 0/12/24/36/48），坐标更干净
+    return Math.ceil(Math.max(20, value) / 4) * 4;
 }
 
-function tmCssVar(name, fallback) {
-    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    return v || fallback;
+// 坐标系配色（随深浅主题切换；浅底由 ctxIsLightTheme 判定后给卡片加 .is-light）
+const TM_PALETTE = {
+    dark: {
+        axis: 'rgba(255, 255, 255, .20)',
+        grid: 'rgba(255, 255, 255, .075)',
+        subGrid: 'rgba(255, 255, 255, .035)',
+        vGrid: 'rgba(255, 255, 255, .045)',
+        tick: 'rgba(255, 255, 255, .30)',
+        label: '#8b93a5',
+        labelStrong: '#eaf3ff',
+        crosshair: 'rgba(125, 211, 252, .55)',
+        dotRing: 'rgba(9, 13, 20, .85)'
+    },
+    light: {
+        axis: 'rgba(30, 55, 95, .26)',
+        grid: 'rgba(30, 55, 95, .10)',
+        subGrid: 'rgba(30, 55, 95, .05)',
+        vGrid: 'rgba(30, 55, 95, .06)',
+        tick: 'rgba(30, 55, 95, .34)',
+        label: '#5a6a82',
+        labelStrong: '#16233a',
+        crosshair: 'rgba(37, 99, 170, .45)',
+        dotRing: 'rgba(255, 255, 255, .9)'
+    }
+};
+
+// 把 tmColorAtRatio 返回的 'rgb(r, g, b)' 补上透明度
+function tmWithAlpha(rgbStr, a) {
+    const m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(rgbStr);
+    return m ? `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${a})` : rgbStr;
 }
 
 function recordPerfTmPoints(data) {
@@ -412,7 +443,7 @@ export function drawPerfTmChart() {
     if (!canvas || !wrap || !wrap.clientWidth) return;
 
     const cssW = wrap.clientWidth;
-    const cssH = wrap.clientHeight || 152;
+    const cssH = wrap.clientHeight || 168;
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const pxW = Math.round(cssW * dpr);
     const pxH = Math.round(cssH * dpr);
@@ -425,10 +456,10 @@ export function drawPerfTmChart() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
 
-    const left = 38;
-    const right = cssW - 8;
-    const top = 12;
-    const bottom = cssH - 22;
+    const left = 44;
+    const right = cssW - 12;
+    const top = 16;
+    const bottom = cssH - 26;
     const plotW = Math.max(10, right - left);
     const plotH = Math.max(10, bottom - top);
 
@@ -450,7 +481,7 @@ export function drawPerfTmChart() {
             for (let i = allSorted.length - 1; i >= 0; i--) {
                 if (allSorted[i].t < tStart) { prev = allSorted[i]; break; }
             }
-            if (prev) {
+            if (prev && firstInside.t - prev.t <= TM_BRIDGE_MAX_GAP) {
                 const k = (tStart - prev.t) / (firstInside.t - prev.t || 1);
                 pts.unshift({ t: tStart, v: prev.v + (firstInside.v - prev.v) * k });
             }
@@ -473,55 +504,110 @@ export function drawPerfTmChart() {
     }
     const yMax = perfState.tmScaleMax;
 
-    // 网格与刻度（任务管理器：5 条水平线 + 6 列垂直分隔）
-    const gridColor = tmCssVar('--w-12', tmCssVar('--w-09', 'rgba(128,128,128,.22)'));
-    const textColor = tmCssVar('--muted-3', '#8b93a5');
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = gridColor;
-    ctx.font = '9.5px ui-monospace, SFMono-Regular, Consolas, monospace';
+    // 坐标系：主/次网格分层、L 形轴线、刻度短线与等宽标签
+    const light = ctxIsLightTheme();
+    const pal = light ? TM_PALETTE.light : TM_PALETTE.dark;
+    const cardEl = $('perf-tm-card');
+    if (cardEl) cardEl.classList.toggle('is-light', light);
 
-    for (let i = 0; i <= 4; i++) {
+    ctx.lineWidth = 1;
+
+    // 半格次网格（虚线）
+    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = pal.subGrid;
+    for (let i = 0; i < 4; i++) {
+        const y = Math.round(top + (plotH * (i + 0.5)) / 4) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(left, y);
+        ctx.lineTo(right, y);
+        ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // 主网格（横向）
+    ctx.strokeStyle = pal.grid;
+    for (let i = 1; i < 4; i++) {
         const y = Math.round(top + (plotH * i) / 4) + 0.5;
         ctx.beginPath();
         ctx.moveTo(left, y);
         ctx.lineTo(right, y);
         ctx.stroke();
+    }
+    // 顶边参考线
+    ctx.beginPath();
+    ctx.moveTo(left, Math.round(top) + 0.5);
+    ctx.lineTo(right, Math.round(top) + 0.5);
+    ctx.stroke();
 
-        // 与任务管理器一致：数值标签放在对应网格线正上方，不压线也不出界
-        const val = yMax * (1 - i / 4);
-        ctx.fillStyle = textColor;
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'bottom';
-        ctx.fillText(Number.isInteger(val) ? String(val) : val.toFixed(1), left - 5, y - 2);
+    // 纵向参考线
+    ctx.strokeStyle = pal.vGrid;
+    for (let i = 1; i < 6; i++) {
+        const x = Math.round(left + (plotW * i) / 6) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, top);
+        ctx.lineTo(x, bottom);
+        ctx.stroke();
     }
 
+    // L 形轴线（左轴 + 底轴）
+    ctx.strokeStyle = pal.axis;
+    ctx.beginPath();
+    ctx.moveTo(left + 0.5, top - 2);
+    ctx.lineTo(left + 0.5, bottom + 0.5);
+    ctx.lineTo(right + 0.5, bottom + 0.5);
+    ctx.stroke();
+
+    // 刻度短线
+    ctx.strokeStyle = pal.tick;
+    for (let i = 0; i <= 4; i++) {
+        const y = Math.round(top + (plotH * i) / 4) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(left - 4, y);
+        ctx.lineTo(left, y);
+        ctx.stroke();
+    }
+    for (let i = 1; i <= 6; i++) {
+        const x = Math.round(left + (plotW * i) / 6) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, bottom);
+        ctx.lineTo(x, bottom + 4);
+        ctx.stroke();
+    }
+
+    // 纵轴刻度标签（等宽数字垂直居中）
+    ctx.font = '9px ui-monospace, SFMono-Regular, Consolas, monospace';
+    ctx.fillStyle = pal.label;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+        const y = top + (plotH * i) / 4;
+        const val = yMax * (1 - i / 4);
+        ctx.fillText(Number.isInteger(val) ? String(val) : val.toFixed(1), left - 7, y + 0.5);
+    }
+
+    // 横轴时间标签（右端「现在」高亮）
     ctx.textBaseline = 'top';
     const xLabels = win === 30
         ? ['-30s', '-25s', '-20s', '-15s', '-10s', '-5s', '现在']
         : (win === 60 ? ['-60s', '-50s', '-40s', '-30s', '-20s', '-10s', '现在'] : ['-2分', '-100s', '-80s', '-60s', '-40s', '-20s', '现在']);
     const labelStride = plotW < 240 ? 2 : 1;
     for (let i = 0; i <= 6; i++) {
-        const x = Math.round(left + (plotW * i) / 6) + 0.5;
-        ctx.beginPath();
-        ctx.moveTo(x, top);
-        ctx.lineTo(x, bottom);
-        ctx.stroke();
         if (i !== 0 && i !== 6 && i % labelStride !== 0) continue;
-        ctx.fillStyle = textColor;
+        ctx.fillStyle = i === 6 ? pal.labelStrong : pal.label;
         if (i === 0) {
             ctx.textAlign = 'left';
-            ctx.fillText(xLabels[i], left, bottom + 5);
+            ctx.fillText(xLabels[i], left, bottom + 9);
         } else if (i === 6) {
             ctx.textAlign = 'right';
-            ctx.fillText(xLabels[i], right, bottom + 5);
+            ctx.fillText(xLabels[i], right, bottom + 9);
         } else {
             ctx.textAlign = 'center';
-            ctx.fillText(xLabels[i], x, bottom + 5);
+            ctx.fillText(xLabels[i], left + (plotW * i) / 6, bottom + 9);
         }
     }
 
     if (!pts.length) {
-        ctx.fillStyle = textColor;
+        ctx.fillStyle = pal.label;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.font = '11px sans-serif';
@@ -539,14 +625,40 @@ export function drawPerfTmChart() {
     ctx.rect(left, top - 12, plotW, plotH + 12);
     ctx.clip();
 
-    // 任务管理器式闭合面积 + 空闲不画贴底蓝线 + 采样间断桥接：
-    // 1) 不按时间空档拆成孤岛——切标签/切软件产生的采样空档用桥接线跨过，面积向下闭合到横轴，不出现垂直断层；
-    // 2) 非零点之间、非零点与相邻零点之间连线，但相邻两个零点之间不连线（空闲段依然干净）。
-    const segments = pts.some(p => p.v > 0) ? [pts] : [];
+    // 任务管理器式闭合面积 + 空闲不画贴底蓝线 + 短空档桥接：
+    // 1) 相邻采样点间隔 ≤ TM_BRIDGE_MAX_GAP 才视为同一连续段并桥接（覆盖轮询抖动/单次超时），
+    //    超过阈值的空档（切后台被浏览器节流、休眠、页面刚打开）直接断开，不拿旧值连出假斜坡；
+    // 2) 非零点之间、非零点与相邻零点之间连线，但相邻两个零点之间不连线（空闲段依然干净）；
+    // 3) 全 0 窗口整体不绘制。
+    const segments = [];
+    if (pts.some(p => p.v > 0)) {
+        let seg = [];
+        for (const p of pts) {
+            if (seg.length && p.t - seg[seg.length - 1].t > TM_BRIDGE_MAX_GAP) {
+                segments.push(seg);
+                seg = [];
+            }
+            seg.push(p);
+        }
+        if (seg.length) segments.push(seg);
+    }
+
+    // 斜向衔接：段首非零时在前方补一个虚拟零点，段尾非零且已断流时在后方补一个虚拟零点，
+    // 让曲线与面积从横轴斜着升起/斜着落回横轴，而不是垂直切落。
+    // 段尾若是仍在推进的最新采样（距现在 ≤ 阈值）则不补，避免画出并不存在的下降趋势。
+    // 虚拟零点只用于绘制，不进入 tmLastLayout.pts（悬停读数仍只对应真实采样）。
+    const drawnSegments = segments.map(seg => {
+        const out = seg.slice();
+        const first = out[0];
+        const last = out[out.length - 1];
+        if (first.v > 0) out.unshift({ t: first.t - TM_EDGE_SLOPE_SEC, v: 0 });
+        if (last.v > 0 && nowSec - last.t > TM_BRIDGE_MAX_GAP) out.push({ t: last.t + TM_EDGE_SLOPE_SEC, v: 0 });
+        return out;
+    });
 
     const fillGrad = tmAreaGradient(ctx, top, bottom);
-    for (const s of segments) {
-        if (s.length < 2) continue;
+    for (const s of drawnSegments) {
+        if (s.length < 2 || !s.some(p => p.v > 0)) continue;
         ctx.beginPath();
         ctx.moveTo(toX(s[0].t), bottom);
         for (const p of s) ctx.lineTo(toX(p.t), toY(p.v));
@@ -563,7 +675,7 @@ export function drawPerfTmChart() {
     ctx.shadowColor = 'rgba(56, 189, 248, 0.35)';
     ctx.shadowBlur = 5;
     ctx.beginPath();
-    for (const s of segments) {
+    for (const s of drawnSegments) {
         if (s.length === 1) {
             const x = toX(s[0].t), y = toY(s[0].v);
             ctx.moveTo(x, y);
@@ -580,12 +692,22 @@ export function drawPerfTmChart() {
     ctx.stroke();
     ctx.shadowBlur = 0;
 
-    // 右端最新亮点：仅当前仍在非零生成时显示，颜色与当前速度高度一致
+    // 右端最新亮点：仅当前仍在非零生成且数据未中断时显示；外圈光晕 + 细描边
     const last = pts[pts.length - 1];
-    if (last.t >= tStart && last.v > 0) {
+    if (last.v > 0 && nowSec - last.t <= TM_BRIDGE_MAX_GAP) {
+        const lx = toX(last.t), ly = toY(last.v);
         const dotColor = tmColorAtRatio(last.v / yMax);
         ctx.beginPath();
-        ctx.arc(toX(last.t), toY(last.v), 3, 0, Math.PI * 2);
+        ctx.arc(lx, ly, 7, 0, Math.PI * 2);
+        ctx.fillStyle = tmWithAlpha(dotColor, 0.2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(lx, ly, 4.6, 0, Math.PI * 2);
+        ctx.strokeStyle = tmWithAlpha(dotColor, 0.55);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(lx, ly, 3, 0, Math.PI * 2);
         ctx.fillStyle = dotColor;
         ctx.shadowColor = dotColor;
         ctx.shadowBlur = 8;
@@ -595,34 +717,62 @@ export function drawPerfTmChart() {
 
     ctx.restore();
 
-    // 悬停十字准星
+    // 十字准星：悬停优先（临时），鼠标离开后若已点击固定则继续显示固定的位置
     tmLastLayout = { left, right, top, bottom, plotW, plotH, tStart, win, yMax, pts };
+    if (tmPinnedT != null && (tmPinnedT < tStart || tmPinnedT > nowSec)) tmPinnedT = null;
     const tip = $('perf-tm-tooltip');
-    if (tmHoverT != null && tmHoverT >= tStart && tmHoverT <= nowSec) {
+    const hoverActive = tmHoverT != null && tmHoverT >= tStart && tmHoverT <= nowSec;
+    const pinActive = tmPinnedT != null && tmPinnedT >= tStart && tmPinnedT <= nowSec;
+    const activeT = hoverActive ? tmHoverT : (pinActive ? tmPinnedT : null);
+    const isPinnedView = !hoverActive && pinActive;
+    if (activeT != null) {
         let nearest = pts[0];
-        let best = Math.abs(pts[0].t - tmHoverT);
+        let best = Math.abs(pts[0].t - activeT);
         for (const p of pts) {
-            const d = Math.abs(p.t - tmHoverT);
+            const d = Math.abs(p.t - activeT);
             if (d < best) { best = d; nearest = p; }
         }
         const hx = toX(nearest.t);
         const hy = toY(nearest.v);
         ctx.save();
         ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = `rgba(${TM_COLOR_RGB}, 0.6)`;
+        ctx.strokeStyle = pal.crosshair;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(Math.round(hx) + 0.5, top);
         ctx.lineTo(Math.round(hx) + 0.5, bottom);
         ctx.stroke();
-        ctx.restore();
         ctx.beginPath();
-        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = tmColorAtRatio(nearest.v / yMax);
+        ctx.moveTo(left, Math.round(hy) + 0.5);
+        ctx.lineTo(right, Math.round(hy) + 0.5);
+        ctx.stroke();
+        ctx.restore();
+        const hoverColor = tmColorAtRatio(nearest.v / yMax);
+        ctx.beginPath();
+        ctx.arc(hx, hy, 6.5, 0, Math.PI * 2);
+        ctx.fillStyle = tmWithAlpha(hoverColor, 0.18);
         ctx.fill();
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.4, 0, Math.PI * 2);
+        ctx.fillStyle = hoverColor;
+        ctx.fill();
+        ctx.strokeStyle = pal.dotRing;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        if (isPinnedView) {
+            // 已固定的点加一圈虚线小环，与临时悬停区分
+            ctx.beginPath();
+            ctx.arc(hx, hy, 9, 0, Math.PI * 2);
+            ctx.setLineDash([2, 2]);
+            ctx.strokeStyle = tmWithAlpha(hoverColor, 0.55);
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.setLineDash([]);
+        }
         if (tip) {
             const ago = Math.max(0, nowSec - nearest.t);
-            tip.textContent = (ago < 0.6 ? '刚刚' : '-' + ago.toFixed(1) + 's') + ' · ' + nearest.v.toFixed(1) + ' tok/s';
+            const prefix = isPinnedView ? '已固定 ' : '';
+            tip.textContent = prefix + (ago < 0.6 ? '刚刚' : '-' + ago.toFixed(1) + 's') + ' · ' + nearest.v.toFixed(1) + ' tok/s';
             tip.classList.remove('hidden');
             const wrapW = wrap.clientWidth;
             const tipLeft = hx + 12 + 150 > wrapW ? hx - 158 : hx + 12;
@@ -665,6 +815,30 @@ function initPerfTaskManagerCard() {
         canvas.addEventListener('mouseleave', () => {
             tmHoverT = null;
             drawPerfTmChart();
+        });
+        // 点击固定/取消固定十字准星：固定后鼠标离开仍保留，再次点击同一点（±6px）、点图表外或按 Esc 取消
+        canvas.addEventListener('click', e => {
+            if (!tmLastLayout) return;
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            if (x < tmLastLayout.left || x > tmLastLayout.right) {
+                if (tmPinnedT != null) { tmPinnedT = null; drawPerfTmChart(); }
+                return;
+            }
+            const t = tmLastLayout.tStart + ((x - tmLastLayout.left) / tmLastLayout.plotW) * tmLastLayout.win;
+            const pxPerSec = tmLastLayout.plotW / tmLastLayout.win;
+            if (tmPinnedT != null && Math.abs(t - tmPinnedT) * pxPerSec <= 6) {
+                tmPinnedT = null;
+            } else {
+                tmPinnedT = t;
+            }
+            drawPerfTmChart();
+        });
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape' && tmPinnedT != null) {
+                tmPinnedT = null;
+                drawPerfTmChart();
+            }
         });
         if (typeof ResizeObserver !== 'undefined') {
             const ro = new ResizeObserver(() => drawPerfTmChart());
@@ -1026,7 +1200,6 @@ function renderPerfContextCard(staleNote = '') {
         row.className = 'perf-ctx-legend-row';
         const sw = document.createElement('span');
         sw.className = 'perf-ctx-swatch';
-        sw.style.background = part.color;
         sw.style.setProperty('--c', part.color);
         const name = document.createElement('span');
         name.className = 'perf-ctx-name';

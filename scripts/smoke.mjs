@@ -374,6 +374,355 @@ try {
   check('生成结束后工具标记转为可点击条目且不残留 tool-ref', tools.hintClickable && !tools.hintStreaming && tools.hintRef === 'mock-ref-1' && tools.hintText.includes('⚙️ run_command') && !tools.bodyHasRef, JSON.stringify({ hintText: tools.hintText, hintClickable: tools.hintClickable, hintRef: tools.hintRef, bodyHasRef: tools.bodyHasRef }));
   check('生成结束后恢复复制/重新生成按钮', tools.actionsDisplay !== 'none' && tools.actionsDisplay !== '', String(tools.actionsDisplay));
 
+  // ---- 5b. 工具标签 ↔ 边栏条目对齐（跨消息轮次、静默工具、点击定位） ----
+  const toolAlign = await evaluate(`(async () => {
+    const tl = await import('/src/sidebar/tool-logs.js');
+    const store = await import('/src/core/store.js');
+    const convs = await import('/src/chat/conversations.js');
+    const conv = convs.getActiveConversation();
+    const backupLogs = JSON.parse(JSON.stringify(store.state.toolLogs[conv.id] || []));
+    const backupMsgs = conv.messages.slice();
+    const mk = (id, tool, input, ref) => ({ id, tool, input, ref, ts: Date.now() });
+
+    conv.messages.length = 0;
+    conv.messages.push(
+      {
+        id: 'align-msg-a', role: 'assistant',
+        reasoning: '**[第 1 轮]**\\n> **[读取文件]** a.txt ⟦tool-ref:r-a1⟧\\n**[第 2 轮]**\\n> **[写入文件]** c.txt ⟦tool-ref:r-a2⟧\\n',
+        content: '先查一下记忆。\\n\\n> ⚙️ memory_index ⟦tool-ref:r-mem⟧\\n\\n> ⚙️ read_file · a.txt ⟦tool-ref:r-a1⟧\\n\\n> ⚙️ write_file · c.txt ⟦tool-ref:r-a2⟧\\n'
+      },
+      {
+        id: 'align-msg-b', role: 'assistant',
+        reasoning: '**[第 1 轮]**\\n> **[写入文件]** b.txt ⟦tool-ref:r-b1⟧\\n',
+        content: '写好了。\\n\\n> ⚙️ write_file · b.txt ⟦tool-ref:r-b1⟧\\n'
+      }
+    );
+    // 模拟旧版按 round 全局合并的持久化结构（无 msgId，不同消息、不同轮次的条目混在按 round 的组里）
+    store.state.toolLogs[conv.id] = [
+      { round: 1, items: [mk('l1', 'read_file', 'a.txt', 'r-a1'), mk('l2', 'write_file', 'b.txt', 'r-b1')] },
+      { round: 2, items: [mk('l3', 'write_file', 'c.txt', 'r-a2')] }
+    ];
+    tl.renderToolLogs(true);
+
+    const panel = document.getElementById('tool-log-panel');
+    const groups = Array.from(panel.querySelectorAll('.tl-round')).map(g => ({
+      head: g.querySelector('.tool-log-round-head')?.textContent || '',
+      count: g.querySelector('.tl-round-count')?.textContent || '',
+      hasNode: !!g.querySelector('.tl-node'),
+      items: Array.from(g.querySelectorAll('.tl-item')).map(el => ({
+        tool: el.dataset.tool,
+        ref: el.dataset.toolRef || '',
+        msgId: el.dataset.msgId || '',
+        silent: el.classList.contains('is-silent'),
+        label: el.querySelector('.tool-log-tool')?.textContent || '',
+        hasIcon: !!el.querySelector('.tl-ico svg'),
+        summary: el.querySelector('.tl-summary')?.textContent || ''
+      }))
+    }));
+    const metaText = panel.querySelector('.tl-panel-meta')?.textContent || '';
+
+    // 点击定位：无日志工具（memory_index）在边栏没有条目，不应错亮其它条目
+    tl.locateToolLog('r-mem', 0, 0);
+    await new Promise(r => setTimeout(r, 140));
+    const highlightedRef = panel.querySelector('.tool-log-item.highlight')?.dataset.toolRef || '';
+    // 无 ref 兜底：按消息 id + 正文标签序号（order）定位，跳过没有日志的标签
+    tl.locateToolLog('', 0, 1);
+    await new Promise(r => setTimeout(r, 140));
+    const highlightedByMsg = panel.querySelector('.tool-log-item.highlight')?.dataset.toolRef || '';
+
+    // 恢复现场
+    conv.messages.length = 0;
+    backupMsgs.forEach(m => conv.messages.push(m));
+    store.state.toolLogs[conv.id] = backupLogs;
+    tl.renderToolLogs(true);
+
+    return { groups, metaText, highlightedRef, highlightedByMsg };
+  })()`);
+  check('边栏轮次跨消息连续编号（第 1、2、3 轮），不再按消息重置',
+    toolAlign.groups.length === 3
+      && toolAlign.groups[0].head.startsWith('第 1 轮') && toolAlign.groups[0].items.length === 1
+      && toolAlign.groups[1].head.startsWith('第 2 轮') && toolAlign.groups[1].items.length === 1
+      && toolAlign.groups[2].head.startsWith('第 3 轮') && toolAlign.groups[2].items.length === 1
+      && toolAlign.groups[0].items[0].ref === 'r-a1' && toolAlign.groups[0].items[0].msgId === 'align-msg-a'
+      && toolAlign.groups[1].items[0].ref === 'r-a2' && toolAlign.groups[1].items[0].msgId === 'align-msg-a'
+      && toolAlign.groups[2].items[0].ref === 'r-b1' && toolAlign.groups[2].items[0].msgId === 'align-msg-b',
+    JSON.stringify(toolAlign.groups));
+  check('没有执行日志的工具（memory_index 等）不进边栏，边栏只保留有日志的工具',
+    toolAlign.groups.every(g => g.items.every(it => it.tool !== 'memory_index' && it.ref !== 'r-mem'))
+      && toolAlign.groups[0].items[0].tool === 'read_file',
+    JSON.stringify(toolAlign.groups.map(g => g.items.map(it => it.tool))));
+  check('点击无日志工具标签不会错配高亮；无 ref 时按消息 id + 正文标签序号精确定位',
+    toolAlign.highlightedRef === '' && toolAlign.highlightedByMsg === 'r-a1',
+    JSON.stringify({ ref: toolAlign.highlightedRef, byMsg: toolAlign.highlightedByMsg }));
+  check('工具日志时间线结构（节点 / 图标 / 中文工具名 / 摘要 / 轮次与总数 meta）',
+    toolAlign.metaText === '3 轮 · 3 个工具'
+      && toolAlign.groups.every(g => g.hasNode && g.count.endsWith('个工具')
+        && g.items.every(it => it.hasIcon && it.label && it.summary)),
+    JSON.stringify({ meta: toolAlign.metaText, groups: toolAlign.groups }));
+
+  // ---- 5c. 工具日志新样式：多行展开 / 空状态 / 全主题色相与对比度 ----
+  const tlStyle = await evaluate(`(async () => {
+    const tl = await import('/src/sidebar/tool-logs.js');
+    const store = await import('/src/core/store.js');
+    const convs = await import('/src/chat/conversations.js');
+    const conv = convs.getActiveConversation();
+    const backupLogs = JSON.parse(JSON.stringify(store.state.toolLogs[conv.id] || []));
+    const backupMsgs = conv.messages.slice();
+    const savedTheme = document.documentElement.getAttribute('data-theme');
+    const panel = document.getElementById('tool-log-panel');
+
+    conv.messages.length = 0;
+    store.state.toolLogs[conv.id] = [];
+    tl.renderToolLogs(true);
+    const empty = {
+      hasIcon: !!panel.querySelector('.tl-empty-ico svg'),
+      title: panel.querySelector('.tl-empty-title')?.textContent || '',
+      meta: panel.querySelector('.tl-panel-meta')?.textContent || ''
+    };
+
+    conv.messages.push({
+      id: 'tl-expand-msg', role: 'assistant',
+      reasoning: '',
+      content: ''
+    });
+    store.state.toolLogs[conv.id] = [{ round: 1, msgId: 'tl-expand-msg', items: [{
+      id: 'l-exp', tool: 'run_command', ref: 'r-exp',
+      input: 'line1\\nline2\\nline3\\nline4\\nline5\\nline6\\nline7', ts: Date.now()
+    }] }];
+    tl.renderToolLogs(true);
+    const input = panel.querySelector('.tl-input');
+    const readTargetMaxH = () => {
+      const prev = input.style.transition;
+      input.style.transition = 'none';
+      const value = parseFloat(getComputedStyle(input).maxHeight);
+      input.style.transition = prev;
+      return value;
+    };
+    const before = {
+      more: panel.querySelector('.tl-more')?.textContent.trim() || '',
+      expanded: !!panel.querySelector('.tl-item.is-expanded'),
+      clipped: input.scrollHeight > input.clientHeight + 2,
+      maxH: readTargetMaxH()
+    };
+    panel.querySelector('.tl-more')?.click();
+    const afterExpand = {
+      label: panel.querySelector('.tl-more span')?.textContent || '',
+      expanded: !!panel.querySelector('.tl-item.is-expanded'),
+      maxH: readTargetMaxH()
+    };
+    panel.querySelector('.tl-more')?.click();
+    const afterCollapse = {
+      label: panel.querySelector('.tl-more span')?.textContent || '',
+      expanded: !!panel.querySelector('.tl-item.is-expanded')
+    };
+
+    const themes = ['night', 'day', 'colorful', 'soda', 'test'];
+    const themeCheck = [];
+    for (const id of themes) {
+      window.LlamaThemes.apply(id, { animate: false, persist: false });
+      await new Promise(r => setTimeout(r, 140)); // 等主题样式表启用后读取计算值
+      const cs = getComputedStyle(panel);
+      const itemCs = getComputedStyle(panel.querySelector('.tl-item'));
+      const inputCs = getComputedStyle(panel.querySelector('.tl-input'));
+      themeCheck.push({
+        id,
+        blue: cs.getPropertyValue('--tl-blue').trim(),
+        tc: itemCs.getPropertyValue('--tc').trim(),
+        inputBg: inputCs.backgroundColor,
+        textCode: inputCs.color,
+        borderColor: itemCs.borderTopColor
+      });
+    }
+    window.LlamaThemes.apply(savedTheme, { animate: false, persist: false });
+    await new Promise(r => setTimeout(r, 140));
+
+    conv.messages.length = 0;
+    backupMsgs.forEach(m => conv.messages.push(m));
+    store.state.toolLogs[conv.id] = backupLogs;
+    tl.renderToolLogs(true);
+    return { empty, before, afterExpand, afterCollapse, themeCheck };
+  })()`);
+  check('工具日志空状态含图标、标题与暂无调用 meta',
+    tlStyle.empty.hasIcon && tlStyle.empty.title === '还没有工具调用' && tlStyle.empty.meta === '暂无调用',
+    JSON.stringify(tlStyle.empty));
+  check('多行命令默认限高并出现展开按钮，点击可展开与收起',
+    tlStyle.before.more.includes('展开全部 7 行') && !tlStyle.before.expanded && tlStyle.before.clipped
+      && tlStyle.afterExpand.expanded && tlStyle.afterExpand.label === '收起'
+      && tlStyle.afterExpand.maxH > tlStyle.before.maxH
+      && !tlStyle.afterCollapse.expanded && tlStyle.afterCollapse.label.includes('展开全部 7 行'),
+    JSON.stringify({ before: tlStyle.before, afterExpand: tlStyle.afterExpand, afterCollapse: tlStyle.afterCollapse }));
+  check('五套主题下工具日志色相 / 输入底色 / 文本色均有有效计算值',
+    tlStyle.themeCheck.length === 5
+      && tlStyle.themeCheck.every(t => /^#[0-9a-f]{6}$/i.test(t.blue) && t.tc === t.blue
+        && t.inputBg && t.inputBg !== 'rgba(0, 0, 0, 0)' && t.textCode && t.borderColor),
+    JSON.stringify(tlStyle.themeCheck));
+
+  // ---- 5d. 正文文件名链接：无工具记录的行内代码（脚本产物）推测型链接 + 点击懒解析 ----
+  const fileLink = await evaluate(`(async () => {
+    const rt = await import('/src/chat/rich-text.js');
+    const store = await import('/src/core/store.js');
+    const convs = await import('/src/chat/conversations.js');
+    const preview = await import('/src/sidebar/preview.js');
+    const reveal = await import('/src/sidebar/file-reveal.js');
+    const conv = convs.ensureConversation();
+    const backupLogs = JSON.parse(JSON.stringify(store.state.toolLogs[conv.id] || []));
+    const backupMsgs = conv.messages.slice();
+    const backupPreviewPath = conv.previewPath || '';
+    const backupViewMode = store.state.viewMode;
+
+    const host = document.createElement('div');
+    host.className = 'rich-text body-text';
+    host.innerHTML = '<p>输出：<code>.drafts/demo/out/</code>（打开 <code>preview.png</code> 看效果），见 <code>main.cpp</code> 与 <code>README.md</code> 及 <code>tex_log_top()</code></p>';
+    document.body.appendChild(host);
+    store.state.toolLogs[conv.id] = [];
+    rt.enhanceRichText(host, false, true);
+    const codes = Array.from(host.querySelectorAll('code')).map(c => ({
+      text: c.textContent,
+      linked: c.classList.contains('md-file-link'),
+      guessed: c.classList.contains('is-guessed'),
+      path: c.dataset.filePath || ''
+    }));
+
+    // 推测型链接在工具记录补齐后升级为确认型链接（完整路径，无 is-guessed）
+    store.state.toolLogs[conv.id] = [{ round: 1, msgId: 'l-msg', items: [
+      { id: 'l1', tool: 'read_file', ref: 'r-main', input: 'src/main.cpp', ts: Date.now() }
+    ] }];
+    rt.enhanceRichText(host, false, true);
+    const confirmed = Array.from(host.querySelectorAll('code')).find(c => c.textContent === 'main.cpp');
+    const confirmedInfo = {
+      linked: confirmed?.classList.contains('md-file-link') || false,
+      guessed: confirmed?.classList.contains('is-guessed') || false,
+      path: confirmed?.dataset.filePath || ''
+    };
+
+    // 方案 C 懒解析：清掉标记后点击未增强的 <code>，用工作区真实存在的 README.md 做端到端定位
+    store.state.toolLogs[conv.id] = [];
+    const lazy = Array.from(host.querySelectorAll('code')).find(c => c.textContent === 'README.md');
+    lazy.classList.remove('md-file-link', 'is-guessed');
+    delete lazy.dataset.filePath;
+    lazy.click();
+    await new Promise(r => setTimeout(r, 350));
+    const afterClick = {
+      linked: lazy.classList.contains('md-file-link'),
+      guessed: lazy.classList.contains('is-guessed'),
+      path: lazy.dataset.filePath || '',
+      highlight: store.state.treeHighlightPath || '',
+      previewPath: store.state.previewPath || ''
+    };
+
+    // 恢复现场，避免残留预览状态污染后续刷新恢复用例
+    preview.closeFilePreview();
+    reveal.clearTreeHighlight();
+    conv.previewPath = backupPreviewPath;
+    store.state.viewMode = backupViewMode;
+    host.remove();
+    store.state.toolLogs[conv.id] = backupLogs;
+    conv.messages.length = 0;
+    backupMsgs.forEach(m => conv.messages.push(m));
+    store.saveConversations();
+    store.saveUiState();
+    return { codes, confirmedInfo, afterClick };
+  })()`);
+  check('无工具记录的行内文件名（如脚本生成的 preview.png）也成为推测型可点击链接，非文件代码不受影响',
+    fileLink.codes.find(c => c.text === 'preview.png')?.linked === true
+      && fileLink.codes.find(c => c.text === 'preview.png')?.guessed === true
+      && fileLink.codes.find(c => c.text === 'preview.png')?.path === 'preview.png'
+      && !fileLink.codes.find(c => c.text === 'tex_log_top()')?.linked
+      && !fileLink.codes.find(c => c.text === '.drafts/demo/out/')?.linked,
+    JSON.stringify(fileLink.codes));
+  check('工具记录确认过的行内文件路径升级为完整路径确认型链接（无 is-guessed）',
+    fileLink.confirmedInfo.linked && !fileLink.confirmedInfo.guessed && fileLink.confirmedInfo.path === 'src/main.cpp',
+    JSON.stringify(fileLink.confirmedInfo));
+  check('点击未增强的疑似文件名代码可现场懒解析并定位到工作区文件（方案 C）',
+    fileLink.afterClick.linked && fileLink.afterClick.guessed && fileLink.afterClick.path === 'README.md'
+      && fileLink.afterClick.highlight === 'README.md' && fileLink.afterClick.previewPath === 'README.md',
+    JSON.stringify(fileLink.afterClick));
+
+  // ---- 5e. 同名文件多候选菜单 + 对话上下文优先 + .drafts 检索放行 ----
+  const dup = await evaluate(`(async () => {
+    const store = await import('/src/core/store.js');
+    const convs = await import('/src/chat/conversations.js');
+    const preview = await import('/src/sidebar/preview.js');
+    const reveal = await import('/src/sidebar/file-reveal.js');
+    const { API_BASE } = await import('/src/core/config.js');
+    const conv = convs.ensureConversation();
+    const backupLogs = JSON.parse(JSON.stringify(store.state.toolLogs[conv.id] || []));
+    const backupPreviewPath = conv.previewPath || '';
+    const backupViewMode = store.state.viewMode;
+
+    // 后端按名查找放行 .drafts/<conv>/out（用工作区现有草稿文件做只读验证）
+    const findDrafts = await (await fetch(API_BASE + '/api/files/find?name=askpass.cmd')).json();
+
+    // 该对话曾读过 .drafts/demo/out/README.md，应在同名候选里排第一
+    store.state.toolLogs[conv.id] = [{ round: 1, msgId: 'dup-msg', items: [
+      { id: 'd1', tool: 'read_file', ref: 'r-dup', input: '.drafts/demo/out/README.md', ts: Date.now() }
+    ] }];
+    const anchor = document.createElement('code');
+    anchor.className = 'md-file-link is-guessed';
+    anchor.dataset.filePath = 'README.md';
+    anchor.textContent = 'README.md';
+    document.body.appendChild(anchor);
+
+    const origFetch = window.fetch;
+    window.fetch = async (url, ...rest) => {
+      const u = String(url);
+      if (u.includes('/api/files?')) {
+        return new Response(JSON.stringify({ exists: false, entries: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('/api/files/find')) {
+        return new Response(JSON.stringify({ ok: true, name: 'README.md', matches: [
+          { path: 'README.md', name: 'README.md', size: 200, mtime: '2026-12-28T10:00:00Z' },
+          { path: '.drafts/demo/out/README.md', name: 'README.md', size: 100, mtime: '2026-12-28T08:00:00Z' }
+        ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('/api/file?')) {
+        return new Response(JSON.stringify({ exists: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(url, ...rest);
+    };
+    anchor.click();
+    await new Promise(r => setTimeout(r, 220));
+    const menu = document.querySelector('.file-reveal-menu');
+    const btns = menu ? Array.from(menu.querySelectorAll('.file-reveal-menu-item')) : [];
+    const items = btns.map(b => ({
+      path: b.dataset.path,
+      tag: b.querySelector('.file-reveal-menu-tag')?.textContent || ''
+    }));
+    const head = menu?.querySelector('.file-reveal-menu-head')?.textContent || '';
+    btns[0]?.click();
+    await new Promise(r => setTimeout(r, 220));
+    const afterPick = {
+      menuClosed: !document.querySelector('.file-reveal-menu'),
+      highlight: store.state.treeHighlightPath || '',
+      previewPath: store.state.previewPath || ''
+    };
+    window.fetch = origFetch;
+
+    preview.closeFilePreview();
+    reveal.closeFileRevealMenu();
+    reveal.clearTreeHighlight();
+    anchor.remove();
+    conv.previewPath = backupPreviewPath;
+    store.state.viewMode = backupViewMode;
+    store.state.toolLogs[conv.id] = backupLogs;
+    store.saveConversations();
+    store.saveUiState();
+    return { findDrafts: findDrafts.matches || [], head, items, afterPick };
+  })()`);
+  check('按文件名查找放行项目笔记本 .drafts 下的脚本产物',
+    dup.findDrafts.some(m => m.path.startsWith('.drafts/') && m.path.endsWith('askpass.cmd')),
+    JSON.stringify(dup.findDrafts));
+  check('同名文件弹出候选菜单，本次对话出现过的路径置顶并标注',
+    dup.head.includes('2 个同名文件')
+      && dup.items.length === 2
+      && dup.items[0].path === '.drafts/demo/out/README.md' && dup.items[0].tag === '本次对话'
+      && dup.items[1].path === 'README.md' && dup.items[1].tag === '',
+    JSON.stringify({ head: dup.head, items: dup.items }));
+  check('选择候选后关闭菜单并按选中路径精确定位',
+    dup.afterPick.menuClosed && dup.afterPick.highlight === '.drafts/demo/out/README.md'
+      && dup.afterPick.previewPath === '.drafts/demo/out/README.md',
+    JSON.stringify(dup.afterPick));
+
   // ---- 6. 刷新恢复（含首帧防闪探针） ----
   const bootProbe = await send('Page.addScriptToEvaluateOnNewDocument', {
     source: `(() => {
@@ -910,6 +1259,17 @@ try {
     cv.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
     const tipHiddenAfterLeave = document.getElementById('perf-tm-tooltip').classList.contains('hidden');
 
+    // 点击固定十字准星：鼠标离开后仍保留；再次点击同一位置取消固定
+    const pinX = rect.left + rect.width * 0.5;
+    const pinY = rect.top + rect.height * 0.5;
+    cv.dispatchEvent(new MouseEvent('mousemove', { clientX: pinX, clientY: pinY, bubbles: true }));
+    cv.dispatchEvent(new MouseEvent('click', { clientX: pinX, clientY: pinY, bubbles: true }));
+    cv.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+    const pinVisible = !document.getElementById('perf-tm-tooltip').classList.contains('hidden');
+    const pinText = document.getElementById('perf-tm-tooltip').textContent;
+    cv.dispatchEvent(new MouseEvent('click', { clientX: pinX, clientY: pinY, bubbles: true }));
+    const pinCleared = document.getElementById('perf-tm-tooltip').classList.contains('hidden');
+
     // 切换 30 秒窗口
     document.querySelector('.perf-tm-range-btn[data-tm-window="30"]').click();
     const active30 = document.querySelector('.perf-tm-range-btn[data-tm-window="30"]').classList.contains('active')
@@ -952,7 +1312,7 @@ try {
     m.drawPerfTmChart();
     const cssW = wrap.clientWidth, cssH = wrap.clientHeight;
     const dprX = cv.width / cssW, dprY = cv.height / cssH;
-    const leftPx = 38 * dprX, rightPx = (cssW - 8) * dprX, bottomPx = (cssH - 22) * dprY, topPx = 12 * dprY;
+    const leftPx = 44 * dprX, rightPx = (cssW - 12) * dprX, bottomPx = (cssH - 26) * dprY, topPx = 16 * dprY;
     const win = m.perfState.tmWindowSec;
     const alphaAt = (age, v) => {
       const yMaxNow = m.perfState.tmScaleMax;
@@ -978,7 +1338,7 @@ try {
     }
     m.renderPerfData(edgeData);
     m.drawPerfTmChart();
-    const colX = Math.round((38 + 2.2) * dprX);
+    const colX = Math.round((44 + 2.2) * dprX);
     const yStartPx = Math.max(0, Math.round(topPx));
     const yEndPx = Math.min(cv.height, Math.round(bottomPx) + 1);
     const colPx = ctx.getImageData(colX, 0, 1, cv.height).data;
@@ -992,22 +1352,59 @@ try {
     }
     const edgeSpanCss = maxY >= 0 ? (maxY - minY) / dprY : 0;
 
-    // 跨无采样空档桥接：age 30~12 之间完全没有采样点（模拟切后台），中间应有桥接线和连续面积
+    // 短空档桥接：age 30~26 之间 4s 没有采样点（模拟轮询抖动/单次超时），中间应有桥接线和连续面积
     m.resetPerfTmSamples();
     const nowB = Date.now() / 1000;
     const bridgeData = [];
     for (let age = 50; age >= 30; age -= 0.5) bridgeData.push({ t: nowB - age, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
-    for (let age = 12; age >= 0; age -= 0.5) bridgeData.push({ t: nowB - age, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
+    for (let age = 26; age >= 0; age -= 0.5) bridgeData.push({ t: nowB - age, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
     m.renderPerfData(bridgeData);
     m.drawPerfTmChart();
-    const bridgeAreaAlpha = alphaAt(21, 14);
-    // 细线描边宽度 2.2px，取中点周围 9x9 邻域最大 alpha 避免抗锯齿亚像素偏差（断层岛中此处应为 0）
-    const bxCss = leftPx + (((drawNow - 21) - (drawNow - win)) / win) * (rightPx - leftPx);
+    const bridgeAreaAlpha = alphaAt(28, 14);
+    // 细线描边宽度 2.2px，取中点周围 9x9 邻域最大 alpha 避免抗锯齿亚像素偏差（断开处此处应为 0）
+    const bxCss = leftPx + (((drawNow - 28) - (drawNow - win)) / win) * (rightPx - leftPx);
     const byCss = bottomPx - (40 / m.perfState.tmScaleMax) * (bottomPx - topPx);
     const patchSize = Math.max(5, Math.round(9 * dprX));
     const patch = ctx.getImageData(Math.round(bxCss) - Math.floor(patchSize / 2), Math.round(byCss) - Math.floor(patchSize / 2), patchSize, patchSize).data;
     let bridgeLineAlpha = 0;
     for (let i = 3; i < patch.length; i += 4) if (patch[i] > bridgeLineAlpha) bridgeLineAlpha = patch[i];
+
+    // 大空档断开：age 55~40 与 age 10~0 之间空档 30s（浏览器后台节流/休眠），不得连线也不得填充假斜坡
+    m.resetPerfTmSamples();
+    const nowGap = Date.now() / 1000;
+    const gapData = [];
+    for (let age = 55; age >= 40; age -= 0.5) gapData.push({ t: nowGap - age, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
+    for (let age = 10; age >= 0; age -= 0.5) gapData.push({ t: nowGap - age, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
+    m.renderPerfData(gapData);
+    m.drawPerfTmChart();
+    const gapDrawNow = Date.now() / 1000;
+    const gxCss = leftPx + (((gapDrawNow - 25) - (gapDrawNow - win)) / win) * (rightPx - leftPx);
+    const gyCss = bottomPx - (40 / m.perfState.tmScaleMax) * (bottomPx - topPx);
+    const gapPatch = ctx.getImageData(Math.round(gxCss) - Math.floor(patchSize / 2), Math.round(gyCss) - Math.floor(patchSize / 2), patchSize, patchSize).data;
+    let gapLineAlpha = 0;
+    for (let i = 3; i < gapPatch.length; i += 4) if (gapPatch[i] > gapLineAlpha) gapLineAlpha = gapPatch[i];
+    const gapAreaAlpha = alphaAt(25, 14);
+    // 断开后每一段自身的面积仍必须闭合到横轴：取两侧段内曲线下方的填充像素
+    const gapSegAreaAlpha1 = alphaAt(48, 14);
+    const gapSegAreaAlpha2 = alphaAt(5, 14);
+    // 段尾/段首与横轴斜向衔接（任务管理器式斜降/斜升），而非垂直切落
+    const gapSlopeTailAlpha = alphaAt(39.75, 10);
+    const gapSlopeHeadAlpha = alphaAt(10.25, 10);
+
+    // 窗外陈旧非零点 + 窗口内全 0：不得用旧值在左边界插值出假斜坡（当前/平均/峰值全 0 时画布应无线条）
+    m.resetPerfTmSamples();
+    const nowStale = Date.now() / 1000;
+    const staleData = [{ t: nowStale - 70, busy: 1, slots: 1, tps: 40, gen_total: 1, gpu_used: 7000, gpu_total: 8151 }];
+    for (let age = 50; age >= 0; age -= 0.5) staleData.push({ t: nowStale - age, busy: 0, slots: 1, tps: 0, gen_total: 1, gpu_used: 7000, gpu_total: 8151 });
+    m.renderPerfData(staleData);
+    m.drawPerfTmChart();
+    const stalePx = ctx.getImageData(0, 0, cv.width, cv.height).data;
+    let staleBluePx = 0;
+    for (let i = 0; i < stalePx.length; i += 4) {
+      if (stalePx[i + 3] > 100 && stalePx[i + 2] > 180 && stalePx[i + 1] > 140 && stalePx[i] < 100) staleBluePx++;
+    }
+    const staleCur = document.getElementById('perf-tm-cur').textContent;
+    const stalePeak = document.getElementById('perf-tm-peak').textContent;
 
     // 后台轻量采样：切到别的侧栏标签（全量轮询停、后台 TPS 采样仍在推进 perfState.latest）
     document.getElementById('sidebar-tab-buddy').click();
@@ -1018,9 +1415,10 @@ try {
     const tAfterBg = m.perfState.latest ? m.perfState.latest.t : 0;
     document.getElementById('sidebar-tab-perf').click();
 
-    return { cur, peak, avg, painted, bluePx, greenPx, yellowPx, tipVisible, tipText, tipHiddenAfterLeave, active30, lastFallback, lastDirect, idleCur, blueStrokePx,
+    return { cur, peak, avg, painted, bluePx, greenPx, yellowPx, tipVisible, tipText, tipHiddenAfterLeave, pinVisible, pinText, pinCleared, active30, lastFallback, lastDirect, idleCur, blueStrokePx,
       fallSlopeAlpha, riseSlopeAlpha, idleBaseAlpha1, idleBaseAlpha2, areaClosedAlpha, edgeSpanCss,
-      bridgeLineAlpha, bridgeAreaAlpha, fullStoppedInBg, bgAdvanced: tAfterBg > tBeforeBg };
+      bridgeLineAlpha, bridgeAreaAlpha, gapLineAlpha, gapAreaAlpha, gapSegAreaAlpha1, gapSegAreaAlpha2, gapSlopeTailAlpha, gapSlopeHeadAlpha, staleBluePx, staleCur, stalePeak,
+      fullStoppedInBg, bgAdvanced: tAfterBg > tBeforeBg };
   })()`);
   check('曲线当前/峰值/平均值正确且画布有实际像素绘制',
     tmSynth.cur === '69.0' && tmSynth.peak === '69.0' && Number(tmSynth.avg) > 30 && tmSynth.painted > 500,
@@ -1039,15 +1437,28 @@ try {
   check('曲线滚动至左边界时窗外采样点不堆叠成竖条',
     tmSynth.edgeSpanCss > 0 && tmSynth.edgeSpanCss < 25,
     JSON.stringify({ edgeSpanCss: tmSynth.edgeSpanCss }));
-  check('切后台产生的无采样空档画桥接线并连续闭合面积，不再形成垂直断层',
+  check('短空档（≤5s）画桥接线并连续闭合面积，不再形成垂直断层',
     tmSynth.bridgeLineAlpha > 150 && tmSynth.bridgeAreaAlpha > 5,
     JSON.stringify({ bridgeLineAlpha: tmSynth.bridgeLineAlpha, bridgeAreaAlpha: tmSynth.bridgeAreaAlpha }));
+  check('大空档（>5s，如后台节流/休眠）直接断开，不连线也不填充假斜坡，但两侧每段面积仍闭合到横轴',
+    tmSynth.gapLineAlpha === 0 && tmSynth.gapAreaAlpha === 0
+      && tmSynth.gapSegAreaAlpha1 > 5 && tmSynth.gapSegAreaAlpha2 > 5,
+    JSON.stringify({ gapLineAlpha: tmSynth.gapLineAlpha, gapAreaAlpha: tmSynth.gapAreaAlpha, segArea: [tmSynth.gapSegAreaAlpha1, tmSynth.gapSegAreaAlpha2] }));
+  check('段尾/段首与横轴斜向衔接（任务管理器式斜降/斜升），不是垂直切落',
+    tmSynth.gapSlopeTailAlpha > 5 && tmSynth.gapSlopeHeadAlpha > 5,
+    JSON.stringify({ tail: tmSynth.gapSlopeTailAlpha, head: tmSynth.gapSlopeHeadAlpha }));
+  check('窗外陈旧非零点不会在左边界插值出假斜坡（窗口内全 0 时画布无线条且统计为 0）',
+    tmSynth.staleBluePx === 0 && tmSynth.staleCur === '0.0' && tmSynth.stalePeak === '0.0',
+    JSON.stringify({ staleBluePx: tmSynth.staleBluePx, staleCur: tmSynth.staleCur, stalePeak: tmSynth.stalePeak }));
   check('离开性能标签后停止全量轮询但后台轻量采集仍持续推进 TPS 数据',
     tmSynth.fullStoppedInBg && tmSynth.bgAdvanced,
     JSON.stringify({ fullStoppedInBg: tmSynth.fullStoppedInBg, bgAdvanced: tmSynth.bgAdvanced }));
   check('曲线悬停显示十字准星读数、离开隐藏，30秒窗口可切换',
     tmSynth.tipVisible && tmSynth.tipText.includes('tok/s') && tmSynth.tipHiddenAfterLeave && tmSynth.active30,
     JSON.stringify({ tip: tmSynth.tipText, active30: tmSynth.active30 }));
+  check('点击固定十字准星：鼠标离开后仍显示固定读数，再次点击同一点取消',
+    tmSynth.pinVisible && tmSynth.pinText.includes('已固定') && tmSynth.pinText.includes('tok/s') && tmSynth.pinCleared,
+    JSON.stringify({ pinVisible: tmSynth.pinVisible, pinText: tmSynth.pinText, pinCleared: tmSynth.pinCleared }));
   check('上轮解码速度同时兼容 predicted_per_second 与 predicted_n/predicted_ms 折算',
     tmSynth.lastFallback === '50.0' && tmSynth.lastDirect === '62.5',
     JSON.stringify({ fallback: tmSynth.lastFallback, direct: tmSynth.lastDirect }));
@@ -1119,6 +1530,96 @@ try {
     document.getElementById('sidebar-tab-file').click();
     files.setFilePreviewOpen(false);
   })()`);
+
+  // ---- 滚动逻辑优化：rail 几何缓存与流式渲染避让主动滚动 ----
+  const railPerf = await evaluate(`(async () => {
+    const store = await import('/src/core/store.js');
+    const messages = await import('/src/chat/messages.js');
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const prevActiveId = store.state.activeId;
+    const N = 30;
+    const conv = {
+      id: '__rail_perf_test__', title: 'rail-perf-test', chatMode: 'chat', updatedAt: Date.now(),
+      messages: []
+    };
+    for (let i = 0; i < N; i++) {
+      conv.messages.push({ id: 'u' + i, role: 'user', content: '第 ' + i + ' 条测试用户消息' });
+      conv.messages.push({ id: 'a' + i, role: 'assistant', content: '回答 ' + i + '：' + '内容'.repeat(30) });
+    }
+    store.state.conversations.push(conv);
+    store.state.activeId = conv.id;
+    messages.renderMessages();
+    await document.fonts.ready;
+    await sleep(250);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    const railMod = await import('/src/sidebar/rail.js');
+    const scroll = document.getElementById('chat-scroll');
+    const proto = Element.prototype;
+    const origRect = proto.getBoundingClientRect;
+    // 在同一个同步执行回合里预热缓存并连续模拟 10 次纯滚动，排除定时器/异步尺寸变化干扰
+    let rectCalls = 0;
+    let activeAtEnd = '';
+    let activeAtMid = '';
+    proto.getBoundingClientRect = function () {
+      if (this.classList && this.classList.contains('msg')) rectCalls++;
+      return origRect.call(this);
+    };
+    try {
+      railMod.updateRailMarkers(); // 预热：清掉初始 dirty 标记
+      rectCalls = 0;
+      for (let step = 1; step <= 10; step++) {
+        scroll.scrollTop = (scroll.scrollHeight - scroll.clientHeight) * (step / 10);
+        railMod.updateRailMarkers();
+        if (step === 10) activeAtEnd = document.querySelector('#msg-rail-dashes .msg-dash.active')?.dataset.index;
+        if (step === 5) activeAtMid = document.querySelector('#msg-rail-dashes .msg-dash.active')?.dataset.index;
+      }
+      scroll.scrollTop = 0;
+      railMod.updateRailMarkers();
+    } finally {
+      proto.getBoundingClientRect = origRect;
+    }
+    const activeAtTop = document.querySelector('#msg-rail-dashes .msg-dash.active')?.dataset.index;
+
+    // 恢复测试前会话
+    store.state.conversations = store.state.conversations.filter(c => c.id !== conv.id);
+    store.state.activeId = prevActiveId;
+    messages.renderMessages();
+    return { rectCalls, activeAtEnd, activeAtMid, activeAtTop };
+  })()`);
+  check('rail 纯滚动帧 0 次消息布局读取（几何缓存生效）且高亮定位准确',
+    railPerf.rectCalls === 0 && railPerf.activeAtEnd === '29' && railPerf.activeAtTop === '0'
+      && Number(railPerf.activeAtMid) > 5 && Number(railPerf.activeAtMid) < 25,
+    JSON.stringify(railPerf));
+
+  const deferResult = await evaluate(`(async () => {
+    const rt = await import('/src/chat/rich-text.js');
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const host = document.getElementById('chat-scroll');
+    const mk = () => { const d = document.createElement('div'); d.className = 'body-text rich-text'; host.appendChild(d); return d; };
+    const c1 = mk();
+    const c2 = mk();
+    try {
+      // 无滚动时正常渲染
+      rt.scheduleRichRender(c1, '无滚动渲染测试段落', true);
+      await sleep(250);
+      const renderedNormally = c1.textContent.includes('无滚动渲染测试段落');
+
+      // 模拟用户正在滚轮滚动时调用流式渲染：应暂缓；滚动停止后补渲
+      host.dispatchEvent(new WheelEvent('wheel', { bubbles: true }));
+      rt.scheduleRichRender(c2, '滚动期间暂缓测试段落', true);
+      await sleep(85);
+      const deferredDuringScroll = !c2.textContent.includes('滚动期间暂缓测试段落');
+      await sleep(450);
+      const renderedAfterQuiet = c2.textContent.includes('滚动期间暂缓测试段落');
+      return { renderedNormally, deferredDuringScroll, renderedAfterQuiet };
+    } finally {
+      c1.remove(); c2.remove();
+    }
+  })()`);
+  check('流式 Markdown 在用户主动滚动时暂缓重排、滚动停止后自动补渲',
+    deferResult.renderedNormally && deferResult.deferredDuringScroll && deferResult.renderedAfterQuiet,
+    JSON.stringify(deferResult));
 
   console.log('\n=== ERRORS (' + errors.length + ') ===');
   for (const e of errors) console.log(e);

@@ -2,7 +2,9 @@
 :root {
   --theme-transition-duration: 420ms;
   --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
-  --font-code: Consolas, "Cascadia Mono", "Courier New", monospace;
+  /* 拉丁字符用等宽字体，汉字显式指定 Noto Sans SC（思源黑体），避免系统回退到又细又旧的宋体；
+     与正文的 Microsoft YaHei UI 区分开，代码块里的中文更清晰、更有代码感。 */
+  --font-code: Consolas, "Cascadia Mono", "Courier New", "Noto Sans SC", monospace;
   --rich-red: #FF8A8A;
   --rich-green: #8BE0A4;
   --rich-blue: #8AB4F8;

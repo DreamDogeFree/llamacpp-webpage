@@ -29,6 +29,11 @@ html[data-theme="colorful"] {
 
   --menu-bg: #1A1E2A;
   --input-bg: #11141D;
+  /* 代码块：磨砂玻璃让流光色块透进来，与多彩动态背景相融 */
+  --code-block-bg: rgba(255, 255, 255, .07);
+  --code-block-border: rgba(255, 255, 255, .16);
+  --code-block-blur: blur(18px) saturate(1.5);
+  --code-block-shadow: inset 0 1px 0 rgba(255, 255, 255, .12);
   --option-bg: #151822;
   --gutter-bg: #12151F;
 

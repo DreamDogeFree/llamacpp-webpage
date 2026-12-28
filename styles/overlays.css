@@ -81,6 +81,36 @@ html.temp-mode .row-more { display: none; }
   border-radius: 10px; box-shadow: 0 12px 32px var(--k-04);
 }
 
+/* 同名文件多候选选择菜单 */
+.file-reveal-menu {
+  position: fixed; z-index: 90;
+  width: 290px; max-width: calc(100vw - 16px);
+  max-height: 320px; overflow-y: auto;
+  padding: 6px;
+  background: var(--menu-bg); border: 1px solid var(--w-12);
+  border-radius: 10px; box-shadow: 0 12px 32px var(--k-04);
+}
+.file-reveal-menu-head {
+  padding: 3px 7px 6px; font-size: 10.5px; color: var(--muted-2);
+  border-bottom: 1px solid var(--w-08); margin-bottom: 4px;
+}
+.file-reveal-menu-item {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%; padding: 6px 7px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--text-2);
+  font: 11.5px/1.4 Consolas, "Cascadia Mono", "Courier New", monospace;
+  text-align: left; cursor: pointer;
+}
+.file-reveal-menu-item:hover { background: var(--w-08); }
+.file-reveal-menu-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-reveal-menu-dir { color: var(--muted-2); }
+.file-reveal-menu-name { color: var(--text-1); font-weight: 600; }
+.file-reveal-menu-tag {
+  flex: none; padding: 1px 5px; border-radius: 5px;
+  background: var(--indigo-18); color: var(--accent-2);
+  font: 10px/1.4 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
 /* 顶栏标题点击后的对话属性面板（固定定位，位置由 JS 按标题位置计算） */
 .conv-props {
   position: fixed; z-index: 85;

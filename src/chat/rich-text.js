@@ -8,6 +8,33 @@ export let richMd = null;
 export const richRenderTimers = new WeakMap();
 export const richRenderLastText = new WeakMap();
 export const richRenderLastAt = new WeakMap();
+// 用户主动滚动（滚轮/触摸/翻页键）期间暂缓流式 Markdown 的 DOM 重排，把重活让到滚动帧间隙
+const userScrollActiveUntil = new WeakMap();
+const richRenderDeferStart = new WeakMap();
+const USER_SCROLL_QUIET_MS = 160;
+const MAX_STREAM_SCROLL_DEFER_MS = 500;
+let userScrollTrackBound = false;
+
+function markUserScrolling(scrollEl) {
+    if (scrollEl) userScrollActiveUntil.set(scrollEl, performance.now() + USER_SCROLL_QUIET_MS);
+}
+
+function ensureUserScrollTracking() {
+    if (userScrollTrackBound) return;
+    userScrollTrackBound = true;
+    const bind = el => {
+        if (!el) return;
+        el.addEventListener('wheel', () => markUserScrolling(el), { passive: true });
+        el.addEventListener('touchmove', () => markUserScrolling(el), { passive: true });
+        el.addEventListener('keydown', event => {
+            if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(event.key)) {
+                markUserScrolling(el);
+            }
+        }, { passive: true });
+    };
+    bind(els.chatScroll);
+    bind(els.sideChatMessages);
+}
 
 /* ===== 气泡富文本：Markdown / GFM / LaTeX / 代码高亮 / 白名单彩色文本 ===== */
 
@@ -47,7 +74,7 @@ const LOCAL_FILE_EXTS = new Set([
 const EXTERNAL_SCHEME_RE = /^(?:https?:|mailto:|tel:|ftp:|ftps:|sms:|geo:|data:|blob:)/i;
 
 // 文本最后一段是否「文件名.代码/文档扩展名」（扩展名清单刻意不含 .io/.ai 等常见网站后缀，避免误伤 claude.ai / github.io）
-function looksLikeLocalFileName(text) {
+export function looksLikeLocalFileName(text) {
     const value = String(text || '').trim();
     if (!value || value.length > 260 || /\s/.test(value)) return false;
     const base = value.split(/[\\/]/).pop() || '';
@@ -129,19 +156,149 @@ export function initRichRenderer() {
     }
 }
 
-function normalizeCjkSymbolBold(text) {
-    const src = String(text || '');
-    if (!/[\u3400-\u9fff]\*\*[`$]/.test(src)) return src;
-    const fences = findFenceRanges(src);
-    let out = '';
-    let last = 0;
-    for (const range of fences) {
-        out += src.slice(last, range.start).replace(/([\u3400-\u9fff])\*\*(?=[`$])/g, '$1 **');
-        out += src.slice(range.start, range.end);
-        last = range.end;
+/* ===== 中文 Markdown 的 CommonMark 侧翼规则补丁 =====
+ * 模型在中文里常把标点紧贴 ** / * / _ / ~~ 的闭合侧，或把 # / - / 1. 直接贴到标题、列表文字上；
+ * 按 CommonMark 严格侧翼规则这些会被当成普通符号，导致加粗/斜体/删除线/标题/列表整段失效。
+ * 这里在渲染前做有界规整：
+ *   1) 围栏代码、行内代码、数学公式、转义字符一律跳过；
+ *   2) 只对「成对且侧翼失败」的定界符补一个空格，不改其语义；
+ *   3) 同时覆盖旧的「中文**$x$**」「中文**`code`**」场景。
+ */
+function isSpaceChar(ch) { return ch == null || /\s/.test(ch); }
+function isPunctChar(ch) { return ch != null && /[\p{P}\p{S}]/u.test(ch); }
+function isWordChar(ch) { return ch != null && !isSpaceChar(ch) && !isPunctChar(ch); }
+
+function buildProtectedMask(text, fences) {
+    const mask = new Uint8Array(text.length);
+    for (const r of fences) mask.fill(1, r.start, r.end);
+    let i = 0;
+    while (i < text.length) {
+        if (mask[i]) { i++; continue; }
+        const ch = text[i];
+        if (ch === '\\' && i + 1 < text.length) {
+            mask[i] = 1; mask[i + 1] = 1; i += 2; continue;
+        }
+        if (ch === '`') {
+            let j = i;
+            while (j < text.length && text[j] === '`') j++;
+            const run = j - i;
+            let k = j, close = -1;
+            while (k < text.length && !mask[k]) {
+                if (text[k] === '`') {
+                    let m = k;
+                    while (m < text.length && text[m] === '`') m++;
+                    if (m - k === run) { close = m; break; }
+                    k = m;
+                } else k++;
+            }
+            const end = close > 0 ? close : j;
+            mask.fill(1, i, end);
+            i = end;
+            continue;
+        }
+        if (ch === '$') {
+            const two = text[i + 1] === '$';
+            const delim = two ? '$$' : '$';
+            const lineEnd = text.indexOf('\n', i + delim.length);
+            const limit = lineEnd < 0 ? text.length : lineEnd;
+            let k = i + delim.length, close = -1;
+            while (k < limit) {
+                if (text[k] === '\\') { k += 2; continue; }
+                if (text.startsWith(delim, k)) { close = k + delim.length; break; }
+                k++;
+            }
+            if (close > i + delim.length * 2) {
+                mask.fill(1, i, close);
+                i = close;
+                continue;
+            }
+            i += delim.length;
+            continue;
+        }
+        i++;
     }
-    out += src.slice(last).replace(/([\u3400-\u9fff])\*\*(?=[`$])/g, '$1 **');
+    return mask;
+}
+
+// 标题、无序列表、有序列表标记后缺空格（排除分隔线 --- / *** 与七级 #）
+function normalizeBlockMarkers(text, fences) {
+    const lines = String(text || '').split('\n');
+    let offset = 0, fi = 0;
+    return lines.map(line => {
+        const start = offset, end = offset + line.length;
+        offset = end + 1;
+        while (fi < fences.length && fences[fi].end <= start) fi++;
+        if (fi < fences.length && start >= fences[fi].start && end <= fences[fi].end) return line;
+        let out = line.replace(/^([ \t]{0,3})(#{1,6})(?=[^\s#])/, '$1$2 ');
+        out = out.replace(/^([ \t]{0,3})([-+*])(?=[^\s*\-+])/, '$1$2 ');
+        out = out.replace(/^([ \t]{0,3})(\d{1,9}[.)])(?=[^\s])/, '$1$2 ');
+        return out;
+    }).join('\n');
+}
+
+function isLeftFlanking(key, before, after) {
+    if (isSpaceChar(after)) return false;
+    if (isPunctChar(after)) return isSpaceChar(before) || isPunctChar(before);
+    return key !== '_' && key !== '__' || !isWordChar(before);
+}
+function isRightFlanking(key, before, after) {
+    if (isSpaceChar(before)) return false;
+    if (isPunctChar(before)) return isSpaceChar(after) || isPunctChar(after);
+    return key !== '_' && key !== '__' || !isWordChar(after);
+}
+
+// 给成对但侧翼不成立的强调定界符补空格，使中文标点紧贴的 ** / * / _ / ~~ 正常渲染
+function normalizeEmphasisFlanking(text, mask) {
+    const runs = [];
+    let i = 0;
+    while (i < text.length) {
+        if (mask[i]) { i++; continue; }
+        const ch = text[i];
+        if ((ch === '*' || ch === '_') && text[i + 1] === ch && text[i + 2] !== ch) {
+            runs.push({ key: ch + ch, pos: i, len: 2 }); i += 2; continue;
+        }
+        if ((ch === '*' || ch === '_') && text[i + 1] !== ch) {
+            runs.push({ key: ch, pos: i, len: 1 }); i += 1; continue;
+        }
+        if (ch === '~' && text[i + 1] === '~' && text[i + 2] !== '~') {
+            runs.push({ key: '~~', pos: i, len: 2 }); i += 2; continue;
+        }
+        i++;
+    }
+    const byKey = new Map();
+    for (const r of runs) {
+        if (!byKey.has(r.key)) byKey.set(r.key, []);
+        byKey.get(r.key).push(r);
+    }
+    const chBefore = pos => pos > 0 ? text[pos - 1] : ' ';
+    const chAfter = pos => pos < text.length ? text[pos] : ' ';
+    const inserts = [];
+    for (const [key, list] of byKey) {
+        for (let n = 0; n + 1 < list.length; n += 2) {
+            const op = list[n], cl = list[n + 1];
+            if (!isLeftFlanking(key, chBefore(op.pos), chAfter(op.pos + op.len))) {
+                inserts.push(op.pos);
+            }
+            if (!isRightFlanking(key, chBefore(cl.pos), chAfter(cl.pos + cl.len))) {
+                inserts.push(cl.pos + cl.len);
+            }
+        }
+    }
+    if (!inserts.length) return text;
+    // 从右往左插入，避免下标漂移
+    inserts.sort((a, b) => b - a);
+    let out = text;
+    for (const pos of inserts) out = out.slice(0, pos) + ' ' + out.slice(pos);
     return out;
+}
+
+function normalizeCjkMarkdown(text) {
+    const src = String(text || '');
+    if (!src) return src;
+    const fences = findFenceRanges(src);
+    const blocked = normalizeBlockMarkers(src, fences);
+    const mask = buildProtectedMask(blocked, findFenceRanges(blocked));
+    return normalizeEmphasisFlanking(blocked, mask);
 }
 
 export function renderMarkdownHtml(text) {
@@ -174,9 +331,8 @@ export function renderMarkdownHtml(text) {
     }
     processed += applyColorMarkers(raw.slice(last));
 
-    // CommonMark 侧翼规则把 $ / ` 视为标点，导致「中文**$x$**」或「中文**`x`**」无法开加粗。
-    // 在非围栏代码段里给这种紧贴符号的 ** 补一个空格（中文排版上更自然，复制原文也不受影响）。
-    processed = normalizeCjkSymbolBold(processed);
+    // 中文输出的 CommonMark 侧翼规则补丁：标点紧贴的 ** / * / _ / ~~、标题/列表标记缺空格
+    processed = normalizeCjkMarkdown(processed);
 
     let html = richMd.render(processed);
     html = window.DOMPurify.sanitize(html, { ADD_ATTR: ['style', 'target', 'rel'] });
@@ -469,18 +625,26 @@ function enhanceFileLinks(container, records) {
         }
         if (finalPath) link.title = '打开并预览 ' + finalPath;
     });
-    if (!records.length) return;
+    // 行内代码路径匹配：
+    //   - 工具记录里有唯一完整路径 → 确认型链接（常显虚线），data-file-path 用完整相对路径；
+    //   - 工具记录没有（例如 run_command 里脚本生成的图片）但文本像本地文件名 → 推测型链接（.is-guessed，
+    //     默认弱化、hover 才显现），data-file-path 先用原始文本，点击时由文件区按文件名在工作区校验/查找。
     container.querySelectorAll('code').forEach(code => {
-        if (code.closest('pre') || code.classList.contains('md-file-link')) return;
+        if (code.closest('pre')) return;
         const raw = (code.textContent || '').trim();
         if (!raw || raw.length > 260) return;
+        const guessed = code.classList.contains('is-guessed');
+        // 已确认链接不动；推测型允许在工具记录补齐后升级为完整路径的确认型链接
+        if (code.classList.contains('md-file-link') && !guessed) return;
         const path = resolveInlineCodePath(records, raw);
-        if (!path) return;
+        if (!path && !looksLikeLocalFileName(raw)) return;
+        const finalPath = path || raw;
         code.classList.add('md-file-link');
-        code.dataset.filePath = path;
+        code.classList.toggle('is-guessed', !path);
+        code.dataset.filePath = finalPath;
         code.setAttribute('role', 'button');
         code.tabIndex = 0;
-        code.title = '打开并预览 ' + path;
+        code.title = (path ? '打开并预览 ' : '查找并预览 ') + finalPath;
     });
 }
 
@@ -533,6 +697,9 @@ export function enhanceRichText(container, streaming = false, isAssistant = fals
         quote.tabIndex = 0;
         if (refMatch) quote.dataset.toolRef = refMatch[1];
         if (ownerIndex >= 0) quote.dataset.msgIndex = String(ownerIndex);
+        const ownerMsgEl = container.closest ? container.closest('.msg') : null;
+        const ownerMsgId = ownerMsgEl && ownerMsgEl.dataset ? ownerMsgEl.dataset.msgId : '';
+        if (ownerMsgId) quote.dataset.msgId = ownerMsgId;
         quote.dataset.hintIndex = String(hintIndex++);
         if (hintPath && summaryText) {
             quote.querySelectorAll('p').forEach(p => {
@@ -998,12 +1165,14 @@ export function followIfAtBottom(scrollEl, mutate) {
 
 export function scheduleRichRender(container, text, streaming = false) {
     if (!container) return;
+    ensureUserScrollTracking();
     const value = typeof text === 'string' ? text : '';
     const timer = richRenderTimers.get(container);
     const scrollEl = scrollParentForRich(container);
     if (!streaming) {
         if (timer) clearTimeout(timer);
         richRenderTimers.delete(container);
+        richRenderDeferStart.delete(container);
         richRenderLastText.set(container, value);
         richRenderLastAt.set(container, performance.now());
         followIfAtBottom(scrollEl, () => renderRichTextInto(container, value, false, true));
@@ -1017,11 +1186,21 @@ export function scheduleRichRender(container, text, streaming = false) {
     const lastAt = richRenderLastAt.get(container) || 0;
     const interval = streamingRenderInterval(value.length);
     const wait = Math.max(0, interval - (now - lastAt));
-    richRenderTimers.set(container, setTimeout(() => {
+    richRenderTimers.set(container, setTimeout(function flush() {
         richRenderTimers.delete(container);
         if (!container.isConnected) return;
-        richRenderLastAt.set(container, performance.now());
         const targetScroll = scrollParentForRich(container);
+        // 用户正在主动滚动且本次暂缓未超过上限时，短延迟让到滚动间隙；超过上限则照常渲染不拖内容
+        const nowMs = performance.now();
+        const deferSince = richRenderDeferStart.get(container) || 0;
+        if (targetScroll && (userScrollActiveUntil.get(targetScroll) || 0) > nowMs
+            && (!deferSince || nowMs - deferSince < MAX_STREAM_SCROLL_DEFER_MS)) {
+            if (!deferSince) richRenderDeferStart.set(container, nowMs);
+            richRenderTimers.set(container, setTimeout(flush, 50));
+            return;
+        }
+        richRenderDeferStart.delete(container);
+        richRenderLastAt.set(container, nowMs);
         followIfAtBottom(targetScroll, () => renderStreamingMarkdown(container, richRenderLastText.get(container) || ''));
     }, wait));
 }

@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="zh-Hans" data-theme="night">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>工具调用边栏 · 样式预览</title>
+<style>
+  html[data-theme="night"] {
+    color-scheme: dark;
+    --bg-page: #0B0D14;
+    --glass: rgba(15, 18, 28, .86);
+    --w-04: rgba(255, 255, 255, .04);
+    --w-05: rgba(255, 255, 255, .05);
+    --w-07: rgba(255, 255, 255, .07);
+    --w-08: rgba(255, 255, 255, .08);
+    --w-09: rgba(255, 255, 255, .09);
+    --w-12: rgba(255, 255, 255, .12);
+    --w-18: rgba(255, 255, 255, .18);
+    --w-30: rgba(255, 255, 255, .30);
+    --text-1: #F3F4F6;
+    --text-2: #E5E7EB;
+    --text-3: #C7CBD5;
+    --muted-2: #8E95A5;
+    --muted-3: #6E7583;
+    --muted-4: #565D6E;
+    --input-bg: #0d1017;
+    --fade-bg: #12161f;
+    --panel-glow: rgba(76, 194, 255, .10);
+  }
+  html[data-theme="day"] {
+    color-scheme: light;
+    --bg-page: #EEF2F8;
+    --glass: rgba(255, 255, 255, .92);
+    --w-04: rgba(15, 23, 42, .03);
+    --w-05: rgba(15, 23, 42, .035);
+    --w-07: rgba(15, 23, 42, .06);
+    --w-08: rgba(15, 23, 42, .075);
+    --w-09: rgba(15, 23, 42, .09);
+    --w-12: rgba(15, 23, 42, .11);
+    --w-18: rgba(15, 23, 42, .18);
+    --w-30: rgba(15, 23, 42, .24);
+    --text-1: #1B2230;
+    --text-2: #2A3242;
+    --text-3: #39445A;
+    --muted-2: #6B7689;
+    --muted-3: #7E889B;
+    --muted-4: #98A2B3;
+    --input-bg: #ffffff;
+    --fade-bg: #f4f7fb;
+    --panel-glow: rgba(76, 194, 255, .12);
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { min-height: 100%; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    background:
+      radial-gradient(900px 480px at 18% -12%, var(--panel-glow), transparent 62%),
+      var(--bg-page);
+    color: var(--text-1);
+    padding: 28px 32px 48px;
+  }
+
+  .demo-head { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+  .demo-title { font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+  .demo-sub { font-size: 12px; color: var(--muted-2); margin-top: 2px; }
+  .demo-tools { margin-left: auto; display: flex; gap: 8px; }
+  .demo-btn {
+    border: 1px solid var(--w-12); background: var(--w-05); color: var(--text-2);
+    padding: 6px 12px; border-radius: 8px; font-size: 12px; cursor: pointer;
+    transition: background .15s ease, border-color .15s ease;
+  }
+  .demo-btn:hover { background: var(--w-08); border-color: var(--w-30); }
+  .demo-stage { display: flex; gap: 30px; align-items: flex-start; flex-wrap: wrap; }
+
+  /* ===== 侧栏面板外壳 ===== */
+  .side-panel {
+    width: 292px;
+    padding: 10px 8px 12px;
+    border: 1px solid var(--w-08);
+    border-radius: 14px;
+    background: var(--glass);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .30);
+  }
+  html[data-theme="day"] .side-panel { box-shadow: 0 14px 32px rgba(35, 60, 95, .12); }
+  .panel-top {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 2px 6px 9px; margin-bottom: 10px;
+    border-bottom: 1px solid var(--w-08);
+  }
+  .panel-top-title { font-size: 12px; font-weight: 600; color: var(--text-2); }
+  .panel-top-meta {
+    margin-left: auto; font-size: 10px; color: var(--muted-3);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+
+  /* ===== 时间线式分组 ===== */
+  .tl-panel { display: flex; flex-direction: column; gap: 12px; }
+  .tl-round {
+    display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 8px;
+  }
+  .tl-rail { position: relative; }
+  .tl-rail::before {
+    content: ""; position: absolute; left: 7px; top: 16px; bottom: -12px;
+    width: 1px; background: linear-gradient(180deg, var(--w-12), var(--w-05));
+  }
+  .tl-round:last-child .tl-rail::before { bottom: 8px; }
+  .tl-node {
+    position: absolute; left: 3px; top: 5px;
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--tc);
+    box-shadow: 0 0 0 2px var(--fade-bg), 0 0 8px color-mix(in srgb, var(--tc) 60%, transparent);
+  }
+
+  .tl-round-head { display: flex; align-items: center; gap: 6px; min-height: 18px; padding: 1px 0 2px; }
+  .tl-round-chip {
+    font: 600 10px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+    color: var(--text-2);
+    padding: 2px 7px; border-radius: 6px;
+    background: var(--w-08);
+    border: 1px solid var(--w-08);
+    letter-spacing: .2px;
+  }
+  .tl-round-count { font-size: 10.5px; color: var(--muted-3); }
+  .tl-round-line { flex: 1; height: 1px; background: linear-gradient(90deg, var(--w-12), transparent); }
+
+  .tl-items { display: flex; flex-direction: column; gap: 7px; margin-top: 5px; }
+
+  /* ===== 工具卡片 ===== */
+  .tl-item {
+    position: relative;
+    display: flex; flex-direction: column; gap: 7px;
+    padding: 8px 9px 9px;
+    border: 1px solid var(--w-08);
+    border-radius: 10px;
+    background: var(--w-04);
+    transition: border-color .18s ease, background .18s ease, box-shadow .18s ease;
+    cursor: pointer;
+  }
+  .tl-item:hover { border-color: var(--w-18); background: var(--w-05); }
+  .tl-item.is-highlight {
+    border-color: color-mix(in srgb, var(--tc) 55%, transparent);
+    background: color-mix(in srgb, var(--tc) 9%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--tc) 15%, transparent), 0 0 14px color-mix(in srgb, var(--tc) 18%, transparent);
+  }
+
+  .tl-item-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .tl-ico {
+    width: 20px; height: 20px; flex: none;
+    display: grid; place-items: center;
+    border-radius: 6px;
+    color: var(--tc);
+    background: color-mix(in srgb, var(--tc) 15%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 22%, transparent);
+  }
+  .tl-ico svg { width: 12px; height: 12px; display: block; }
+  .tl-name { flex: none; font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+  .tl-summary {
+    flex: 1; min-width: 0;
+    font-size: 10.5px; color: var(--muted-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .tl-idx {
+    flex: none; margin-left: auto;
+    font: 10px/1 ui-monospace, SFMono-Regular, Consolas, monospace;
+    color: var(--muted-4);
+  }
+
+  .tl-input {
+    margin: 0; padding: 7px 9px;
+    border: 1px solid var(--w-07);
+    border-radius: 8px;
+    background: var(--input-bg);
+    color: var(--text-3);
+    font: 11px/1.6 Consolas, "Cascadia Mono", "Courier New", monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+    max-height: 5em; overflow: hidden;
+    position: relative;
+    transition: max-height .2s ease;
+  }
+  .tl-input::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 14px;
+    background: linear-gradient(180deg, transparent, var(--input-bg));
+    pointer-events: none;
+  }
+  .tl-item.is-expanded .tl-input { max-height: 40em; }
+  .tl-item.is-expanded .tl-input::after { display: none; }
+  .tl-input.is-path { max-height: 3.4em; }
+  .tl-input.is-path::after { display: none; }
+  .tl-ps { color: var(--tc); font-weight: 600; user-select: none; }
+  .tl-path-dir { color: var(--muted-2); }
+  .tl-path-file { color: var(--text-1); font-weight: 600; }
+
+  .tl-more {
+    align-self: flex-start;
+    display: inline-flex; align-items: center; gap: 3px;
+    border: 0; background: transparent; cursor: pointer;
+    padding: 0 1px; margin-top: -2px;
+    font-size: 10px; color: var(--muted-2);
+    transition: color .15s ease;
+  }
+  .tl-more:hover { color: var(--text-1); }
+  .tl-more svg { width: 9px; height: 9px; transition: transform .18s ease; }
+  .tl-item.is-expanded .tl-more svg { transform: rotate(180deg); }
+
+  /* ===== 空状态 ===== */
+  .tl-empty {
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    padding: 46px 18px 40px; text-align: center;
+  }
+  .tl-empty-ico {
+    width: 42px; height: 42px; border-radius: 13px;
+    display: grid; place-items: center;
+    color: var(--muted-2);
+    background: var(--w-05);
+    border: 1px solid var(--w-08);
+  }
+  .tl-empty-ico svg { width: 20px; height: 20px; }
+  .tl-empty-title { font-size: 12px; font-weight: 600; color: var(--text-2); }
+  .tl-empty-sub { font-size: 11px; color: var(--muted-3); line-height: 1.6; max-width: 200px; }
+
+  /* ===== 说明区 ===== */
+  .demo-note { width: 320px; font-size: 12px; line-height: 1.75; color: var(--muted-2); }
+  .demo-note b { display: block; color: var(--text-2); font-weight: 600; margin: 14px 0 4px; }
+  .demo-note b:first-child { margin-top: 0; }
+  .demo-note ul { list-style: none; }
+  .demo-note li { position: relative; padding-left: 13px; margin-bottom: 5px; }
+  .demo-note li::before {
+    content: ""; position: absolute; left: 1px; top: 8px;
+    width: 4px; height: 4px; border-radius: 50%; background: #4cc2ff; opacity: .75;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="demo-head">
+    <div>
+      <div class="demo-title">工具调用边栏 · 样式预览</div>
+      <div class="demo-sub">预览文件，未修改项目源码</div>
+    </div>
+    <div class="demo-tools">
+      <button class="demo-btn" id="btn-empty" type="button">切换空状态</button>
+      <button class="demo-btn" id="btn-theme" type="button">切换到日间</button>
+    </div>
+  </div>
+
+  <div class="demo-stage">
+    <div class="side-panel">
+      <div class="panel-top">
+        <span class="panel-top-title">工具调用</span>
+        <span class="panel-top-meta" id="panel-meta">3 轮 · 5 个工具</span>
+      </div>
+
+      <div class="tl-panel" id="tl-panel">
+        <!-- 第 1 轮 -->
+        <section class="tl-round">
+          <div class="tl-rail"><span class="tl-node" style="--tc:#22d3ee"></span></div>
+          <div>
+            <div class="tl-round-head">
+              <span class="tl-round-chip">第 1 轮</span>
+              <span class="tl-round-count">2 个工具</span>
+              <span class="tl-round-line"></span>
+            </div>
+            <div class="tl-items">
+              <article class="tl-item" style="--tc:#22d3ee">
+                <header class="tl-item-head">
+                  <span class="tl-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2.5"/><path d="M9 9.5h6M9 13h4"/></svg></span>
+                  <span class="tl-name">本机开发环境</span>
+                  <span class="tl-summary">读取 README.md</span>
+                  <span class="tl-idx">#1</span>
+                </header>
+              </article>
+
+              <article class="tl-item" style="--tc:#6ea8fe">
+                <header class="tl-item-head">
+                  <span class="tl-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg></span>
+                  <span class="tl-name">终端命令</span>
+                  <span class="tl-summary">Get-ChildItem -Force</span>
+                  <span class="tl-idx">#2</span>
+                </header>
+                <pre class="tl-input"><span class="tl-ps">PS&gt; </span>Get-ChildItem -Force | Select-Object Name, Length, Mode
+Get-Content -LiteralPath .\README.md -TotalCount 20
+Get-ChildItem -LiteralPath .\.drafts -Recurse -ErrorAction SilentlyContinue</pre>
+                <button class="tl-more" type="button">
+                  <span>展开全部 3 行</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+                </button>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- 第 2 轮 -->
+        <section class="tl-round">
+          <div class="tl-rail"><span class="tl-node" style="--tc:#fbbf24"></span></div>
+          <div>
+            <div class="tl-round-head">
+              <span class="tl-round-chip">第 2 轮</span>
+              <span class="tl-round-count">1 个工具</span>
+              <span class="tl-round-line"></span>
+            </div>
+            <div class="tl-items">
+              <article class="tl-item" style="--tc:#fbbf24">
+                <header class="tl-item-head">
+                  <span class="tl-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 14h6M9 17h4"/></svg></span>
+                  <span class="tl-name">写入文件</span>
+                  <span class="tl-summary">.drafts/my5rj9w3e6ru9/README.md</span>
+                  <span class="tl-idx">#1</span>
+                </header>
+                <pre class="tl-input is-path"><span class="tl-path-dir">.drafts/my5rj9w3e6ru9/</span><span class="tl-path-file">README.md</span></pre>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- 第 3 轮 -->
+        <section class="tl-round">
+          <div class="tl-rail"><span class="tl-node" style="--tc:#4ade80"></span></div>
+          <div>
+            <div class="tl-round-head">
+              <span class="tl-round-chip">第 3 轮</span>
+              <span class="tl-round-count">2 个工具</span>
+              <span class="tl-round-line"></span>
+            </div>
+            <div class="tl-items">
+              <article class="tl-item is-highlight" style="--tc:#4ade80">
+                <header class="tl-item-head">
+                  <span class="tl-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg></span>
+                  <span class="tl-name">读取文件</span>
+                  <span class="tl-summary">src/main.cpp</span>
+                  <span class="tl-idx">#1</span>
+                </header>
+                <pre class="tl-input is-path"><span class="tl-path-dir">src/</span><span class="tl-path-file">main.cpp</span></pre>
+              </article>
+
+              <article class="tl-item" style="--tc:#c084fc">
+                <header class="tl-item-head">
+                  <span class="tl-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg></span>
+                  <span class="tl-name">联网搜索</span>
+                  <span class="tl-summary">Qwen3.6 tool calling</span>
+                  <span class="tl-idx">#2</span>
+                </header>
+                <pre class="tl-input is-path">Qwen3.6 tool calling parallel</pre>
+              </article>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="tl-empty hidden" id="tl-empty">
+        <div class="tl-empty-ico">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg>
+        </div>
+        <div class="tl-empty-title">还没有工具调用</div>
+        <div class="tl-empty-sub">模型调用工具时，命令与文件操作会按轮次显示在这里。</div>
+      </div>
+    </div>
+
+    <div class="demo-note">
+      <b>改动点</b>
+      <ul>
+        <li>去掉“盒套盒”：外层轮次不再是大边框方块，改成左侧时间线 + 节点 + 小号轮次标签。</li>
+        <li>每个工具一张轻卡片：类型图标 + 中文工具名 + 摘要单行省略 + 序号。</li>
+        <li>输入内容默认限高 2 行，渐变遮罩提示可展开；多行命令显示“展开全部 N 行”。</li>
+        <li>工具类型统一色相（终端蓝 / 读取绿 / 写入琥珀 / 搜索紫 / 网页粉 / 环境青），用于节点、图标底色与高亮。</li>
+        <li>定位高亮改为同色系柔光，不再用粗蓝边框。</li>
+        <li>空状态带图标与引导文案。</li>
+      </ul>
+      <b>说明</b>
+      <ul>
+        <li>点击卡片可切换高亮（模拟从主界面标签定位）。</li>
+        <li>点击多行命令的“展开全部”可展开/收起。</li>
+        <li>右上角可切换夜间/日间与空状态。</li>
+      </ul>
+    </div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  var themeBtn = document.getElementById('btn-theme');
+  themeBtn.addEventListener('click', function () {
+    var next = document.documentElement.dataset.theme === 'day' ? 'night' : 'day';
+    document.documentElement.dataset.theme = next;
+    themeBtn.textContent = next === 'day' ? '切换到夜间' : '切换到日间';
+  });
+  if (location.hash === '#day') {
+    document.documentElement.dataset.theme = 'day';
+    themeBtn.textContent = '切换到夜间';
+  }
+
+  var emptyBtn = document.getElementById('btn-empty');
+  var panel = document.getElementById('tl-panel');
+  var empty = document.getElementById('tl-empty');
+  var meta = document.getElementById('panel-meta');
+  var showingEmpty = false;
+  emptyBtn.addEventListener('click', function () {
+    showingEmpty = !showingEmpty;
+    panel.classList.toggle('hidden', showingEmpty);
+    empty.classList.toggle('hidden', !showingEmpty);
+    meta.textContent = showingEmpty ? '暂无调用' : '3 轮 · 5 个工具';
+    emptyBtn.textContent = showingEmpty ? '返回列表' : '切换空状态';
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('.tl-more'), function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var item = btn.closest('.tl-item');
+      var expanded = item.classList.toggle('is-expanded');
+      btn.querySelector('span').textContent = expanded ? '收起' : '展开全部 3 行';
+    });
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('.tl-item'), function (item) {
+    item.addEventListener('click', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('.tl-item.is-highlight'), function (el) {
+        if (el !== item) el.classList.remove('is-highlight');
+      });
+      item.classList.toggle('is-highlight');
+    });
+  });
+})();
+</script>
+</body>
+</html>

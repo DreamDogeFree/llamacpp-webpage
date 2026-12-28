@@ -55,30 +55,33 @@ export function initRegenMenu() {
 }
 
 // 重新生成前只回退「对话记录」：丢弃目标气泡之后的旧分支、清空目标气泡的思考/工具过程文本，
-// 并按 ref 移除这些被丢弃消息产生的右侧工具日志。
+// 并按消息 id + ref 移除这些被丢弃消息产生的右侧工具日志。
 // 注意：不碰磁盘上的 .drafts 草稿目录或任何工具已写入的文件（草稿要保留失败教训，文件不可盲目回滚）。
 function resetRegenBranch(conv, targetIndex) {
     const discarded = conv.messages.slice(targetIndex);
     const refs = new Set();
-    for (const m of discarded) {
-        if (!m || m.role !== 'assistant') continue;
-        const raw = typeof m.reasoning === 'string' ? m.reasoning : '';
-        for (const match of raw.matchAll(/⟦tool-ref:([^⟧]+)⟧/g)) refs.add(match[1]);
-    }
-
+    const msgIds = new Set();
+    const collect = m => {
+        if (!m || m.role !== 'assistant') return;
+        if (m.id) msgIds.add(m.id);
+        for (const field of [m.reasoning, m.content]) {
+            if (typeof field !== 'string') continue;
+            for (const match of field.matchAll(/⟦tool-ref:([^⟧]+)⟧/g)) refs.add(match[1]);
+        }
+    };
+    discarded.forEach(collect);
     const prev = conv.messages[targetIndex];
-    if (prev && typeof prev.reasoning === 'string') {
-        for (const match of prev.reasoning.matchAll(/⟦tool-ref:([^⟧]+)⟧/g)) refs.add(match[1]);
-    }
+    collect(prev);
 
     const fresh = { id: (prev && prev.id) || makeId(), role: 'assistant', content: '' };
     conv.messages.length = targetIndex;
     conv.messages.push(fresh);
 
-    if (refs.size && conv.id && Array.isArray(state.toolLogs[conv.id])) {
+    if ((refs.size || msgIds.size) && conv.id && Array.isArray(state.toolLogs[conv.id])) {
         const keptGroups = [];
         for (const group of state.toolLogs[conv.id]) {
             if (!group || !Array.isArray(group.items)) continue;
+            if (group.msgId && msgIds.has(group.msgId)) continue;
             const items = group.items.filter(log => !(log && log.ref && refs.has(log.ref)));
             if (items.length) keptGroups.push({ ...group, items });
         }

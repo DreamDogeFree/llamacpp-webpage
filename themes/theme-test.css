@@ -30,6 +30,11 @@ html[data-theme="test"] {
 
   --menu-bg: #14101C;
   --input-bg: #0B0812;
+  /* 代码块：淡紫半透明玻璃，与波浪颗粒主题呼应 */
+  --code-block-bg: rgba(192, 132, 252, .09);
+  --code-block-border: rgba(233, 213, 255, .16);
+  --code-block-blur: blur(14px) saturate(1.2);
+  --code-block-shadow: inset 0 1px 0 rgba(233, 213, 255, .08);
   --option-bg: #110D18;
   --gutter-bg: #0E0A15;
 

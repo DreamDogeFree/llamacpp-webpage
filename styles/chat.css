@@ -159,6 +159,15 @@ html.boot-chat #hero { display: none !important; }
   background: var(--w-12); color: var(--text-1);
   border-bottom-style: solid;
 }
+/* 推测型文件名（工具记录未覆盖，如命令/脚本生成的图片）：默认弱化，hover 提亮 */
+.rich-text code.md-file-link.is-guessed {
+  color: inherit;
+  border-bottom: 1px dotted color-mix(in srgb, var(--muted-2, #8e95a5) 55%, transparent);
+}
+.rich-text code.md-file-link.is-guessed:hover {
+  color: var(--accent-2, #c7d2fe);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent-2, #c7d2fe) 70%, transparent);
+}
 .side-msg-body.rich-text { white-space: normal; }
 /* 流式兜底（渲染库未加载时）以纯文本显示；正常流式直接分块富文本排版 */
 .msg .body .body-text.rich-text.streaming-plain,

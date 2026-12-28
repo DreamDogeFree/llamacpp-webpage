@@ -1,0 +1,787 @@
+<!DOCTYPE html>
+<html lang="zh-Hans" data-theme="night">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>性能监控样式预览 · 采集中闪烁 + 生成速度坐标系</title>
+<style>
+  /* ===== 自包含主题变量（与项目夜间/日间主题一致，仅含本页用到的） ===== */
+  html[data-theme="night"] {
+    color-scheme: dark;
+    --bg-page: #0B0D14;
+    --glass: rgba(15, 18, 28, .80);
+    --w-05: rgba(255, 255, 255, .05);
+    --w-06: rgba(255, 255, 255, .06);
+    --w-08: rgba(255, 255, 255, .08);
+    --w-09: rgba(255, 255, 255, .09);
+    --w-10: rgba(255, 255, 255, .10);
+    --w-12: rgba(255, 255, 255, .12);
+    --w-30: rgba(255, 255, 255, .30);
+    --text-1: #F3F4F6;
+    --text-2: #E5E7EB;
+    --muted-2: #8E95A5;
+    --muted-3: #6E7583;
+    --input-bg: #11141D;
+  }
+  html[data-theme="day"] {
+    color-scheme: light;
+    --bg-page: #EEF2F8;
+    --glass: rgba(255, 255, 255, .86);
+    --w-05: rgba(15, 23, 42, .035);
+    --w-06: rgba(15, 23, 42, .05);
+    --w-08: rgba(15, 23, 42, .075);
+    --w-09: rgba(15, 23, 42, .09);
+    --w-10: rgba(15, 23, 42, .085);
+    --w-12: rgba(15, 23, 42, .11);
+    --w-30: rgba(15, 23, 42, .22);
+    --text-1: #1B2230;
+    --text-2: #2A3242;
+    --muted-2: #6B7689;
+    --muted-3: #7E889B;
+    --input-bg: #FFFFFF;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  .hidden { display: none !important; }
+  html, body { min-height: 100%; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    background:
+      radial-gradient(900px 480px at 18% -12%, rgba(76, 194, 255, .09), transparent 62%),
+      var(--bg-page);
+    color: var(--text-1);
+    padding: 28px 32px 48px;
+  }
+
+  /* ===== demo 外壳 ===== */
+  .demo-head { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+  .demo-title { font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+  .demo-sub { font-size: 12px; color: var(--muted-2); margin-top: 2px; }
+  .demo-tools { margin-left: auto; display: flex; gap: 8px; }
+  .demo-btn {
+    border: 1px solid var(--w-12); background: var(--w-06); color: var(--text-2);
+    padding: 6px 12px; border-radius: 8px; font-size: 12px; cursor: pointer;
+    transition: background .15s ease, border-color .15s ease;
+  }
+  .demo-btn:hover { background: var(--w-10); border-color: var(--w-30); }
+  .demo-stage { display: flex; gap: 30px; align-items: flex-start; flex-wrap: wrap; }
+  .demo-panel {
+    width: 306px; padding: 10px 10px 12px;
+    border: 1px solid var(--w-08); border-radius: 14px;
+    background: var(--glass);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .32);
+  }
+  html[data-theme="day"] .demo-panel { box-shadow: 0 14px 32px rgba(35, 60, 95, .12); }
+  .demo-note { width: 320px; font-size: 12px; line-height: 1.75; color: var(--muted-2); }
+  .demo-note b { display: block; color: var(--text-2); font-weight: 600; margin: 14px 0 4px; }
+  .demo-note b:first-child { margin-top: 0; }
+  .demo-note ul { list-style: none; }
+  .demo-note li { position: relative; padding-left: 13px; margin-bottom: 5px; }
+  .demo-note li::before {
+    content: ""; position: absolute; left: 1px; top: 8px;
+    width: 4px; height: 4px; border-radius: 50%; background: #4cc2ff; opacity: .75;
+  }
+
+  /* ===== 复用项目的性能面板基础样式 ===== */
+  .perf-status {
+    display: flex; align-items: center; gap: 7px;
+    padding: 4px 4px 2px;
+    font-size: 11.5px; color: var(--muted-2);
+  }
+  .perf-led {
+    position: relative;
+    width: 8px; height: 8px; border-radius: 50%; flex: none;
+    background: var(--muted-3);
+  }
+  .perf-status.ok .perf-led { background: #06d6a0; box-shadow: 0 0 8px #06d6a0; }
+  .perf-status.bad .perf-led { background: #ef476f; box-shadow: 0 0 8px #ef476f; }
+  .perf-meta {
+    padding: 0 4px 8px; margin-bottom: 8px;
+    border-bottom: 1px solid var(--w-09);
+    font-size: 10.5px; color: var(--muted-3);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .perf-card {
+    --c: #4f7cff;
+    padding: 8px 10px;
+    border: 1px solid var(--w-09);
+    border-radius: 10px;
+    background: var(--w-05);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .perf-card-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .perf-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex: none;
+    background: var(--c); box-shadow: 0 0 8px var(--c);
+  }
+  .perf-name { font-size: 12px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+  .perf-key {
+    margin-left: auto; flex-shrink: 0;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 10px; color: var(--muted-3);
+  }
+  .perf-tm-card { gap: 6px; }
+  .perf-tm-card .perf-dot {
+    background: linear-gradient(135deg, #1d4ed8 0%, #14b8a6 50%, #f97316 100%);
+    box-shadow: 0 0 8px rgba(20, 184, 166, .55);
+  }
+  .perf-tm-range {
+    display: flex; gap: 2px; flex-shrink: 0;
+    padding: 1px; border-radius: 6px;
+    background: var(--w-08);
+  }
+  .perf-tm-range-btn {
+    border: 0; background: transparent; cursor: pointer;
+    padding: 2px 6px; border-radius: 5px;
+    font-size: 10px; line-height: 1.4; color: var(--muted-2);
+    transition: background .15s ease, color .15s ease;
+  }
+  .perf-tm-range-btn:hover { color: var(--text-1); }
+  .perf-tm-range-btn.active {
+    background: color-mix(in srgb, #4cc2ff 24%, transparent);
+    color: var(--text-1); font-weight: 600;
+  }
+  .perf-tm-tooltip {
+    position: absolute; top: 6px; pointer-events: none;
+    padding: 4px 7px; border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 10px; line-height: 1.45; white-space: nowrap;
+    color: var(--text-1);
+    background: color-mix(in srgb, var(--input-bg, #1b1e22) 92%, transparent);
+    border: 1px solid color-mix(in srgb, #4cc2ff 45%, var(--w-09));
+    box-shadow: 0 4px 12px rgba(0, 0, 0, .35);
+    z-index: 2;
+  }
+  .perf-tm-stats {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px; padding-top: 2px;
+  }
+  .perf-tm-stat { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .perf-tm-stat-label { font-size: 10px; color: var(--muted-3); }
+  .perf-tm-stat-val {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px; font-weight: 700; color: var(--text-1);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* ===== 改动 1：采集中绿色 LED 运行闪烁 ===== */
+  .perf-status.ok .perf-led {
+    animation: perf-led-breathe 1.6s ease-in-out infinite;
+  }
+  .perf-status.ok .perf-led::after {
+    content: ""; position: absolute; inset: -1px; border-radius: 50%;
+    border: 1.5px solid #06d6a0;
+    animation: perf-led-ring 1.6s cubic-bezier(.2, .6, .3, 1) infinite;
+  }
+  @keyframes perf-led-breathe {
+    0%, 100% { opacity: 1; box-shadow: 0 0 9px #06d6a0, 0 0 2px #06d6a0; }
+    50% { opacity: .42; box-shadow: 0 0 3px rgba(6, 214, 160, .5); }
+  }
+  @keyframes perf-led-ring {
+    0% { transform: scale(.8); opacity: .7; }
+    70%, 100% { transform: scale(2.3); opacity: 0; }
+  }
+
+  /* ===== 改动 2：生成速度坐标系（pro 版） ===== */
+  .perf-tm-card--pro { gap: 8px; }
+  .perf-tm-chart-wrap--pro {
+    position: relative;
+    height: 168px;
+    border: 1px solid rgba(125, 211, 252, .16);
+    border-radius: 10px;
+    background:
+      radial-gradient(130% 85% at 88% -12%, rgba(76, 194, 255, .14), transparent 60%),
+      radial-gradient(90% 70% at 0% 112%, rgba(34, 197, 94, .07), transparent 60%),
+      linear-gradient(180deg, #0e141e 0%, #090d14 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .06),
+      0 6px 18px rgba(0, 0, 0, .32);
+    overflow: hidden;
+  }
+  html[data-theme="day"] .perf-tm-chart-wrap--pro {
+    border-color: rgba(37, 99, 170, .16);
+    background:
+      radial-gradient(130% 85% at 88% -12%, rgba(76, 194, 255, .16), transparent 60%),
+      radial-gradient(90% 70% at 0% 112%, rgba(34, 197, 94, .08), transparent 60%),
+      linear-gradient(180deg, #ffffff 0%, #f2f7fd 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .9),
+      0 6px 16px rgba(35, 60, 95, .10);
+  }
+  .perf-tm-canvas { display: block; width: 100%; height: 100%; }
+  .perf-tm-chart-wrap--pro .perf-tm-tooltip {
+    top: 8px; padding: 4px 8px; border-radius: 7px;
+    border-color: rgba(125, 211, 252, .38);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, .4);
+  }
+  html[data-theme="day"] .perf-tm-chart-wrap--pro .perf-tm-tooltip {
+    border-color: rgba(37, 99, 170, .28);
+    box-shadow: 0 6px 14px rgba(35, 60, 95, .14);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .perf-status.ok .perf-led,
+    .perf-status.ok .perf-led::after { animation: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="demo-head">
+    <div>
+      <div class="demo-title">性能监控 · 样式预览</div>
+      <div class="demo-sub">预览文件，未修改项目源码</div>
+    </div>
+    <div class="demo-tools">
+      <button class="demo-btn" id="demo-theme-btn" type="button">切换到日间</button>
+    </div>
+  </div>
+
+  <div class="demo-stage">
+    <div class="demo-panel">
+      <div class="perf-status ok" id="perf-status">
+        <span class="perf-led"></span>
+        <span>采集中</span>
+      </div>
+      <div class="perf-meta" id="demo-meta">数据点 — · 间隔 0.50s</div>
+
+      <div class="perf-card perf-tm-card perf-tm-card--pro" style="--c:#4cc2ff">
+        <div class="perf-card-head">
+          <span class="perf-dot" style="--c:#4cc2ff"></span>
+          <span class="perf-name">生成速度</span>
+          <span class="perf-key">tok/s</span>
+          <div class="perf-tm-range" role="group" aria-label="曲线时间窗口">
+            <button type="button" class="perf-tm-range-btn" data-win="30">30秒</button>
+            <button type="button" class="perf-tm-range-btn active" data-win="60">60秒</button>
+            <button type="button" class="perf-tm-range-btn" data-win="120">2分钟</button>
+          </div>
+        </div>
+        <div class="perf-tm-chart-wrap perf-tm-chart-wrap--pro" id="perf-tm-chart-wrap">
+          <canvas class="perf-tm-canvas" id="perf-tm-canvas"></canvas>
+          <div class="perf-tm-tooltip hidden" id="perf-tm-tooltip"></div>
+        </div>
+        <div class="perf-tm-stats">
+          <div class="perf-tm-stat"><span class="perf-tm-stat-label">当前</span><span class="perf-tm-stat-val" id="perf-tm-cur">—</span></div>
+          <div class="perf-tm-stat"><span class="perf-tm-stat-label">平均</span><span class="perf-tm-stat-val" id="perf-tm-avg">—</span></div>
+          <div class="perf-tm-stat"><span class="perf-tm-stat-label">峰值</span><span class="perf-tm-stat-val" id="perf-tm-peak">—</span></div>
+          <div class="perf-tm-stat"><span class="perf-tm-stat-label">上轮解码</span><span class="perf-tm-stat-val" id="perf-tm-last">—</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-note">
+      <b>改动 1 · 采集中 LED 闪烁</b>
+      <ul>
+        <li>绿色光点 1.6s 呼吸明暗，同时外圈扩散脉冲环。</li>
+        <li>仅在 <code>.perf-status.ok</code>（采集运行中）播放；未连接/错误状态保持静止。</li>
+        <li>系统开启「减少动态效果」时自动关闭动画。</li>
+      </ul>
+      <b>改动 2 · 生成速度坐标系</b>
+      <ul>
+        <li>网格分层：主网格实线、半格次网格虚线、纵向参考线更淡。</li>
+        <li>L 形轴线 + 刻度短线，等宽刻度数字垂直居中，右端「现在」高亮。</li>
+        <li>图表底：深蓝径向微光 + 顶部内高光，日间主题单独一套浅色底。</li>
+        <li>悬停：竖向 + 横向虚线准星，高亮圆点带外圈光晕。</li>
+        <li>曲线、渐变、面积、斜接与桥接规则保持不变。</li>
+      </ul>
+      <b>说明</b>
+      <ul>
+        <li>预览数据为模拟生成，循环「生成 → 空闲」。</li>
+        <li>30秒 / 60秒 / 2分钟 按钮可点击切换。</li>
+      </ul>
+    </div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  var KEEP_SEC = 600;
+  var BRIDGE_GAP = 5;
+  var EDGE_SLOPE = 0.5;
+  var WIN = 60;
+  var LABELS = {
+    30: ['-30s', '-25s', '-20s', '-15s', '-10s', '-5s', '现在'],
+    60: ['-60s', '-50s', '-40s', '-30s', '-20s', '-10s', '现在'],
+    120: ['-2分', '-100s', '-80s', '-60s', '-40s', '-20s', '现在']
+  };
+  var STOPS = [
+    { r: 0.00, hex: '#1d4ed8', rgb: [29, 78, 216] },
+    { r: 0.15, hex: '#38bdf8', rgb: [56, 189, 248] },
+    { r: 0.32, hex: '#14b8a6', rgb: [20, 184, 166] },
+    { r: 0.48, hex: '#22c55e', rgb: [34, 197, 94] },
+    { r: 0.62, hex: '#a3e635', rgb: [163, 230, 53] },
+    { r: 0.76, hex: '#facc15', rgb: [250, 204, 21] },
+    { r: 0.88, hex: '#f97316', rgb: [249, 115, 22] },
+    { r: 1.00, hex: '#ea580c', rgb: [234, 88, 12] }
+  ];
+  var PAL = {
+    dark: {
+      axis: 'rgba(255,255,255,.20)',
+      grid: 'rgba(255,255,255,.075)',
+      subGrid: 'rgba(255,255,255,.035)',
+      vGrid: 'rgba(255,255,255,.045)',
+      tick: 'rgba(255,255,255,.30)',
+      label: '#8b93a5',
+      labelStrong: '#eaf3ff',
+      crosshair: 'rgba(125,211,252,.55)',
+      dotRing: 'rgba(9,13,20,.85)'
+    },
+    light: {
+      axis: 'rgba(30,55,95,.26)',
+      grid: 'rgba(30,55,95,.10)',
+      subGrid: 'rgba(30,55,95,.05)',
+      vGrid: 'rgba(30,55,95,.06)',
+      tick: 'rgba(30,55,95,.34)',
+      label: '#5a6a82',
+      labelStrong: '#16233a',
+      crosshair: 'rgba(37,99,170,.45)',
+      dotRing: 'rgba(255,255,255,.9)'
+    }
+  };
+
+  var points = [];
+  var hoverT = null;
+  var lastLayout = null;
+  var scaleMax = 40;
+  var seed = 20261228;
+
+  function rnd() {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  }
+
+  function tmNiceCeil(value) {
+    if (!(value > 0)) return 20;
+    // 取 4 的倍数，保证 4 等分后的刻度值都是整数，坐标更干净
+    var v = Math.max(20, value);
+    return Math.ceil(v / 4) * 4;
+  }
+
+  function tmColorAtRatio(ratio) {
+    var r = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+    for (var i = 1; i < STOPS.length; i++) {
+      var a = STOPS[i - 1], b = STOPS[i];
+      if (r <= b.r) {
+        var k = (r - a.r) / (b.r - a.r || 1);
+        var ch = a.rgb.map(function (v, idx) { return Math.round(v + (b.rgb[idx] - v) * k); });
+        return 'rgb(' + ch[0] + ', ' + ch[1] + ', ' + ch[2] + ')';
+      }
+    }
+    var last = STOPS[STOPS.length - 1].rgb;
+    return 'rgb(' + last[0] + ', ' + last[1] + ', ' + last[2] + ')';
+  }
+
+  function withAlpha(rgbStr, a) {
+    var m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(rgbStr);
+    return m ? 'rgba(' + m[1] + ', ' + m[2] + ', ' + m[3] + ', ' + a + ')' : rgbStr;
+  }
+
+  function tmLineGradient(ctx, top, bottom) {
+    var grad = ctx.createLinearGradient(0, bottom, 0, top);
+    for (var i = 0; i < STOPS.length; i++) grad.addColorStop(STOPS[i].r, STOPS[i].hex);
+    return grad;
+  }
+
+  function tmAreaGradient(ctx, top, bottom) {
+    var grad = ctx.createLinearGradient(0, bottom, 0, top);
+    for (var i = 0; i < STOPS.length; i++) {
+      var s = STOPS[i];
+      var alpha = (0.22 + s.r * 0.28).toFixed(3);
+      grad.addColorStop(s.r, 'rgba(' + s.rgb[0] + ', ' + s.rgb[1] + ', ' + s.rgb[2] + ', ' + alpha + ')');
+    }
+    return grad;
+  }
+
+  function setText(id, text) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = text;
+  }
+
+  /* ===== 模拟数据：预填最近 60s，之后按「生成 / 空闲」阶段循环追加 ===== */
+  var t0 = Date.now() / 1000;
+  function seedValue(age) {
+    if (age >= 50 && age <= 58) return 22 + Math.sin(age * 0.9) * 5 + rnd() * 3;
+    if (age >= 32 && age <= 44) return 30 + Math.sin(age * 0.7) * 7 + rnd() * 4;
+    if (age >= 8 && age <= 22) return 18 + Math.sin(age * 1.1) * 4 + rnd() * 3;
+    return 0;
+  }
+  for (var age = 60; age >= 0; age -= 0.5) {
+    points.push({ t: t0 - age, v: Math.round(seedValue(age) * 10) / 10 });
+  }
+
+  var PHASES = [
+    { kind: 'gen', dur: 9, base: 26, amp: 6 },
+    { kind: 'idle', dur: 4 },
+    { kind: 'gen', dur: 7, base: 18, amp: 5 },
+    { kind: 'idle', dur: 6 }
+  ];
+  var phaseStart = t0;
+  var phaseIdx = 0;
+  function nextSample(nowS) {
+    while (nowS - phaseStart > PHASES[phaseIdx].dur) {
+      phaseStart += PHASES[phaseIdx].dur;
+      phaseIdx = (phaseIdx + 1) % PHASES.length;
+    }
+    var ph = PHASES[phaseIdx];
+    var el = nowS - phaseStart;
+    if (ph.kind === 'gen' && el > 0.4 && el < ph.dur - 0.3) {
+      return Math.round(Math.max(2, ph.base + Math.sin(el * 1.3) * ph.amp + (rnd() - 0.5) * 6) * 10) / 10;
+    }
+    return 0;
+  }
+
+  function updateMeta() {
+    var el = document.getElementById('demo-meta');
+    if (!el) return;
+    var last = points[points.length - 1];
+    var time = last ? new Date(last.t * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+    el.textContent = '数据点 ' + points.length + ' · 间隔 0.50s · 更新于 ' + time;
+  }
+
+  setInterval(function () {
+    var nowS = Date.now() / 1000;
+    points.push({ t: nowS, v: nextSample(nowS) });
+    var cutoff = nowS - KEEP_SEC;
+    while (points.length && points[0].t < cutoff) points.shift();
+    updateMeta();
+  }, 500);
+
+  /* ===== 绘制 ===== */
+  function draw() {
+    var wrap = document.getElementById('perf-tm-chart-wrap');
+    var canvas = document.getElementById('perf-tm-canvas');
+    var tip = document.getElementById('perf-tm-tooltip');
+    if (!wrap || !canvas) return;
+    var cssW = wrap.clientWidth, cssH = wrap.clientHeight;
+    if (!cssW || !cssH) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    var pxW = Math.round(cssW * dpr), pxH = Math.round(cssH * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    var light = document.documentElement.dataset.theme === 'day';
+    var pal = light ? PAL.light : PAL.dark;
+
+    var left = 44, right = cssW - 12, top = 16, bottom = cssH - 26;
+    var plotW = right - left, plotH = bottom - top;
+    var nowS = Date.now() / 1000;
+    var tStart = nowS - WIN;
+
+    var all = points.slice().sort(function (a, b) { return a.t - b.t; });
+    var pts = [];
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].t >= tStart && all[i].t <= nowS) pts.push({ t: all[i].t, v: all[i].v });
+    }
+    if (all.length) {
+      var firstIn = null;
+      for (var fi = 0; fi < all.length; fi++) { if (all[fi].t >= tStart) { firstIn = all[fi]; break; } }
+      if (firstIn && firstIn.t > tStart) {
+        var prev = null;
+        for (var pi = all.length - 1; pi >= 0; pi--) { if (all[pi].t < tStart) { prev = all[pi]; break; } }
+        if (prev && firstIn.t - prev.t <= BRIDGE_GAP) {
+          var k = (tStart - prev.t) / (firstIn.t - prev.t || 1);
+          pts.unshift({ t: tStart, v: prev.v + (firstIn.v - prev.v) * k });
+        }
+      }
+    }
+
+    var cur = null, avg = null, peak = null;
+    if (pts.length) {
+      var sum = 0, pk = 0;
+      for (var si = 0; si < pts.length; si++) { sum += pts[si].v; if (pts[si].v > pk) pk = pts[si].v; }
+      cur = pts[pts.length - 1].v;
+      avg = sum / pts.length;
+      peak = pk;
+    }
+    setText('perf-tm-cur', cur != null ? cur.toFixed(1) : '—');
+    setText('perf-tm-avg', avg != null ? avg.toFixed(1) : '—');
+    setText('perf-tm-peak', peak != null ? peak.toFixed(1) : '—');
+    setText('perf-tm-last', peak != null ? (peak * 0.94).toFixed(1) : '—');
+
+    var needMax = tmNiceCeil(Math.max(20, (peak || 0) * 1.1));
+    if (needMax > scaleMax || needMax < scaleMax * 0.5) scaleMax = needMax;
+    var yMax = scaleMax;
+
+    var toX = function (t) { return left + ((t - tStart) / WIN) * plotW; };
+    var toY = function (v) { return bottom - (Math.min(yMax, Math.max(0, v)) / yMax) * plotH; };
+
+    /* ---- 坐标系 ---- */
+    ctx.lineWidth = 1;
+
+    // 半格次网格（虚线）
+    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = pal.subGrid;
+    for (var gi = 0; gi < 4; gi++) {
+      var ys = Math.round(top + plotH * (gi + 0.5) / 4) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(left, ys);
+      ctx.lineTo(right, ys);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // 主网格（横向）
+    ctx.strokeStyle = pal.grid;
+    for (var hi = 1; hi < 4; hi++) {
+      var yh = Math.round(top + plotH * hi / 4) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(left, yh);
+      ctx.lineTo(right, yh);
+      ctx.stroke();
+    }
+    // 顶边参考线
+    ctx.beginPath();
+    ctx.moveTo(left, Math.round(top) + 0.5);
+    ctx.lineTo(right, Math.round(top) + 0.5);
+    ctx.stroke();
+
+    // 纵向参考线
+    ctx.strokeStyle = pal.vGrid;
+    for (var vi = 1; vi < 6; vi++) {
+      var xv = Math.round(left + plotW * vi / 6) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(xv, top);
+      ctx.lineTo(xv, bottom);
+      ctx.stroke();
+    }
+
+    // L 形轴线（左轴 + 底轴）
+    ctx.strokeStyle = pal.axis;
+    ctx.beginPath();
+    ctx.moveTo(left + 0.5, top - 2);
+    ctx.lineTo(left + 0.5, bottom + 0.5);
+    ctx.lineTo(right + 0.5, bottom + 0.5);
+    ctx.stroke();
+
+    // 刻度短线
+    ctx.strokeStyle = pal.tick;
+    for (var ti = 0; ti <= 4; ti++) {
+      var yt = Math.round(top + plotH * ti / 4) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(left - 4, yt);
+      ctx.lineTo(left, yt);
+      ctx.stroke();
+    }
+    for (var tx = 1; tx <= 6; tx++) {
+      var xt = Math.round(left + plotW * tx / 6) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(xt, bottom);
+      ctx.lineTo(xt, bottom + 4);
+      ctx.stroke();
+    }
+
+    // 纵轴刻度标签
+    ctx.font = '9px ui-monospace, SFMono-Regular, Consolas, monospace';
+    ctx.fillStyle = pal.label;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (var yi = 0; yi <= 4; yi++) {
+      var yl = top + plotH * yi / 4;
+      var val = yMax * (1 - yi / 4);
+      var txt = Number.isInteger(val) ? String(val) : val.toFixed(1);
+      ctx.fillText(txt, left - 7, yl + 0.5);
+    }
+
+    // 横轴时间标签
+    ctx.textBaseline = 'top';
+    var xLabels = LABELS[WIN];
+    for (var xi = 0; xi <= 6; xi++) {
+      var xl = left + plotW * xi / 6;
+      ctx.fillStyle = xi === 6 ? pal.labelStrong : pal.label;
+      ctx.textAlign = xi === 0 ? 'left' : (xi === 6 ? 'right' : 'center');
+      ctx.fillText(xLabels[xi], xi === 0 ? left : (xi === 6 ? right : xl), bottom + 9);
+    }
+
+    /* ---- 曲线（渐变 / 面积 / 斜接 / 短空档桥接，规则与项目一致） ---- */
+    var segments = [];
+    if (pts.some(function (p) { return p.v > 0; })) {
+      var seg = [];
+      for (var pi2 = 0; pi2 < pts.length; pi2++) {
+        var p2 = pts[pi2];
+        if (seg.length && p2.t - seg[seg.length - 1].t > BRIDGE_GAP) {
+          segments.push(seg);
+          seg = [];
+        }
+        seg.push(p2);
+      }
+      if (seg.length) segments.push(seg);
+    }
+    var drawn = segments.map(function (sg) {
+      var out = sg.slice();
+      var first = out[0], last = out[out.length - 1];
+      if (first.v > 0) out.unshift({ t: first.t - EDGE_SLOPE, v: 0 });
+      if (last.v > 0 && nowS - last.t > BRIDGE_GAP) out.push({ t: last.t + EDGE_SLOPE, v: 0 });
+      return out;
+    });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top - 4, plotW, plotH + 4);
+    ctx.clip();
+
+    var fillGrad = tmAreaGradient(ctx, top, bottom);
+    for (var fi2 = 0; fi2 < drawn.length; fi2++) {
+      var s = drawn[fi2];
+      if (s.length < 2 || !s.some(function (p) { return p.v > 0; })) continue;
+      ctx.beginPath();
+      ctx.moveTo(toX(s[0].t), bottom);
+      for (var si2 = 0; si2 < s.length; si2++) ctx.lineTo(toX(s[si2].t), toY(s[si2].v));
+      ctx.lineTo(toX(s[s.length - 1].t), bottom);
+      ctx.closePath();
+      ctx.fillStyle = fillGrad;
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = tmLineGradient(ctx, top, bottom);
+    ctx.lineWidth = 2.2;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.4)';
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    for (var di = 0; di < drawn.length; di++) {
+      var ds = drawn[di];
+      if (ds.length === 1) {
+        var dx = toX(ds[0].t), dy = toY(ds[0].v);
+        ctx.moveTo(dx, dy);
+        ctx.lineTo(dx + 0.01, dy);
+        continue;
+      }
+      for (var li = 0; li < ds.length - 1; li++) {
+        var a = ds[li], b = ds[li + 1];
+        if (a.v <= 0 && b.v <= 0) continue;
+        ctx.moveTo(toX(a.t), toY(a.v));
+        ctx.lineTo(toX(b.t), toY(b.v));
+      }
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // 最新亮点（外圈光晕 + 细描边）
+    var lastP = pts[pts.length - 1];
+    if (lastP && lastP.v > 0 && nowS - lastP.t <= BRIDGE_GAP) {
+      var lx = toX(lastP.t), ly = toY(lastP.v);
+      var lc = tmColorAtRatio(lastP.v / yMax);
+      ctx.beginPath();
+      ctx.arc(lx, ly, 7, 0, Math.PI * 2);
+      ctx.fillStyle = withAlpha(lc, 0.2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(lx, ly, 4.6, 0, Math.PI * 2);
+      ctx.strokeStyle = withAlpha(lc, 0.55);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(lx, ly, 3, 0, Math.PI * 2);
+      ctx.fillStyle = lc;
+      ctx.shadowColor = lc;
+      ctx.shadowBlur = 8;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+    ctx.restore();
+
+    /* ---- 悬停十字准星 ---- */
+    lastLayout = { left: left, right: right, top: top, bottom: bottom, plotW: plotW, plotH: plotH, tStart: tStart, win: WIN, yMax: yMax, pts: pts };
+    if (hoverT != null && hoverT >= tStart && hoverT <= nowS && pts.length) {
+      var nearest = pts[0], best = Infinity;
+      for (var ni = 0; ni < pts.length; ni++) {
+        var d = Math.abs(pts[ni].t - hoverT);
+        if (d < best) { best = d; nearest = pts[ni]; }
+      }
+      var hx = toX(nearest.t), hy = toY(nearest.v);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = pal.crosshair;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(hx) + 0.5, top);
+      ctx.lineTo(Math.round(hx) + 0.5, bottom);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(left, Math.round(hy) + 0.5);
+      ctx.lineTo(right, Math.round(hy) + 0.5);
+      ctx.stroke();
+      ctx.restore();
+
+      var hc = tmColorAtRatio(nearest.v / yMax);
+      ctx.beginPath();
+      ctx.arc(hx, hy, 6.5, 0, Math.PI * 2);
+      ctx.fillStyle = withAlpha(hc, 0.18);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3.4, 0, Math.PI * 2);
+      ctx.fillStyle = hc;
+      ctx.fill();
+      ctx.strokeStyle = pal.dotRing;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      if (tip) {
+        var ago = Math.max(0, nowS - nearest.t);
+        tip.textContent = (ago < 0.6 ? '刚刚' : '-' + ago.toFixed(1) + 's') + ' · ' + nearest.v.toFixed(1) + ' tok/s';
+        tip.classList.remove('hidden');
+        var tipW = 132;
+        var tipX = hx + 12 + tipW > cssW ? hx - tipW - 12 : hx + 12;
+        tip.style.left = Math.max(4, tipX) + 'px';
+      }
+    } else if (tip) {
+      tip.classList.add('hidden');
+    }
+  }
+
+  /* ===== 交互 ===== */
+  var canvas = document.getElementById('perf-tm-canvas');
+  canvas.addEventListener('mousemove', function (e) {
+    if (!lastLayout) return;
+    var rect = canvas.getBoundingClientRect();
+    var x = e.clientX - rect.left;
+    if (x < lastLayout.left || x > lastLayout.right) {
+      hoverT = null;
+      draw();
+      return;
+    }
+    hoverT = lastLayout.tStart + ((x - lastLayout.left) / lastLayout.plotW) * lastLayout.win;
+    draw();
+  });
+  canvas.addEventListener('mouseleave', function () {
+    hoverT = null;
+    draw();
+  });
+
+  var winBtns = Array.prototype.slice.call(document.querySelectorAll('.perf-tm-range-btn'));
+  winBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var w = Number(btn.dataset.win);
+      if (!LABELS[w]) return;
+      WIN = w;
+      winBtns.forEach(function (b) { b.classList.toggle('active', b === btn); });
+      draw();
+    });
+  });
+
+  var themeBtn = document.getElementById('demo-theme-btn');
+  function applyTheme(next) {
+    document.documentElement.dataset.theme = next;
+    themeBtn.textContent = next === 'day' ? '切换到夜间' : '切换到日间';
+    draw();
+  }
+  themeBtn.addEventListener('click', function () {
+    applyTheme(document.documentElement.dataset.theme === 'day' ? 'night' : 'day');
+  });
+  if (location.hash === '#day') applyTheme('day');
+
+  updateMeta();
+  draw();
+  setInterval(draw, 250);
+  window.addEventListener('resize', draw);
+})();
+</script>
+</body>
+</html>

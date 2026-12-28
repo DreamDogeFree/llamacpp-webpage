@@ -28,6 +28,7 @@ export function renderMessages() {
         const item = document.createElement('div');
         item.className = 'msg ' + (message.role === 'user' ? 'user' : 'assistant');
         item.dataset.index = String(index);
+        if (message.id) item.dataset.msgId = message.id;
 
         const role = document.createElement('div');
         role.className = 'role';
@@ -81,6 +82,7 @@ export function renderMessages() {
         // renderRichTextInto 时节点还没插入 DOM，closest('.msg') 拿不到；这里用已知 index 补设
         text.querySelectorAll('.tool-inline-hint').forEach(hint => {
             hint.dataset.msgIndex = String(index);
+            if (message.id) hint.dataset.msgId = message.id;
         });
         body.appendChild(text);
 

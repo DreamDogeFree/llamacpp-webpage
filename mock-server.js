@@ -336,8 +336,9 @@ const perfCollectorState = {
 let gpuCache = { gpu_used: null, gpu_total: null, at: 0 };
 let gpuInFlight = null;
 // 与原 8765 engine.get_history() 对齐：返回 [{t, busy, slots, ...}, ...] 历史数组
+// 保留 10 分钟（500ms 轮询约 1200 点），与前端 TM_KEEP_SEC 对齐：2 分钟窗口刷新后也能取到真实历史
 const perfMetricsHistory = [];
-const PERF_HISTORY_MAX = 120;
+const PERF_HISTORY_MAX = 1200;
 
 function collectGpuMemory() {
     // 显存变化慢，缓存 2s 避免每次轮询都起子进程；同时对并发请求做 in-flight 去重
@@ -422,7 +423,9 @@ async function collectMetricsImpl() {
     st.genTotal += tickNew;
     const now = Date.now();
     const dt = st.lastT != null ? (now - st.lastT) / 1000 : 0;
-    const tps = dt > 0 ? (tickNew / dt) : 0;
+    // 采样空档（浏览器后台定时器被节流到 60s+、页面关闭后重开等）期间累积的 token 增量
+    // 不能当成瞬时速度：dt 超过 5s 时本轮记 0，避免在曲线上产生孤立的伪峰值
+    const tps = dt > 0 && dt <= 5 ? (tickNew / dt) : 0;
     st.prevBusy = busy;
     st.lastT = now;
 
@@ -823,12 +826,24 @@ function resolveWorkspacePath(inputPath) {
     return { target, relative: relative.split(path.sep).join('/') };
 }
 
+// WORKSPACE_ROOT 的真实路径几乎不变，缓存起来避免每次列目录都做一次 realpath
+let cachedRealRoot = null;
+async function realWorkspaceRoot() {
+    if (cachedRealRoot) return cachedRealRoot;
+    try {
+        cachedRealRoot = await fsp.realpath(WORKSPACE_ROOT);
+        return cachedRealRoot;
+    } catch {
+        cachedRealRoot = null;
+        return null;
+    }
+}
+
 async function isWithinRealRoot(target) {
     try {
-        const [realRoot, realTarget] = await Promise.all([
-            fsp.realpath(WORKSPACE_ROOT),
-            fsp.realpath(target)
-        ]);
+        const realRoot = await realWorkspaceRoot();
+        if (!realRoot) return false;
+        const realTarget = await fsp.realpath(target);
         const relative = path.relative(realRoot, realTarget);
         return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
     } catch {
@@ -841,72 +856,87 @@ function joinRelative(parent, name) {
     return parent.replace(/\/$/, '') + '/' + name;
 }
 
+// 单目录分页上限：一次最多返回这么多条目，避免大目录把网关和前端一起拖死
+const FILES_PAGE_LIMIT = 300;
+// 只对前若干个文件补 stat 取 size/mtime（目录不需要）：其余项元信息留空，既保住常用显示又避免 N 次 stat
+const FILES_STAT_LIMIT = 80;
+const FILE_NAME_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+
 async function listDirectory(targetDir, relativePath) {
     const dirents = await fsp.readdir(targetDir, { withFileTypes: true });
-    const entries = relativePath
-        ? [{ name: '..', type: 'dir', path: path.posix.dirname(relativePath) === '.' ? '' : path.posix.dirname(relativePath) }]
-        : [];
-
-    const items = await Promise.all(dirents.map(async dirent => {
-        const fullPath = path.join(targetDir, dirent.name);
-        let type = dirent.isDirectory() ? 'dir' : 'file';
-        let size = 0;
-        let mtime = '';
-        try {
-            const stat = await fsp.stat(fullPath);
-            type = stat.isDirectory() ? 'dir' : 'file';
-            size = type === 'file' ? stat.size : 0;
-            mtime = stat.mtime.toISOString();
-        } catch {
-            return null;
-        }
-        return {
+    const parent = relativePath ? (path.posix.dirname(relativePath) === '.' ? '' : path.posix.dirname(relativePath)) : '';
+    const items = [];
+    for (const dirent of dirents) {
+        const isDir = dirent.isDirectory();
+        items.push({
             name: dirent.name,
-            type,
-            size,
-            mtime,
-            path: joinRelative(relativePath, dirent.name)
-        };
-    }));
-
-    for (const item of items) {
-        if (item) entries.push(item);
+            type: isDir ? 'dir' : 'file',
+            size: 0,
+            mtime: '',
+            path: joinRelative(relativePath, dirent.name),
+            _full: path.join(targetDir, dirent.name)
+        });
     }
-    return entries;
+    // 目录优先 + 名称排序，保证分页/focus 窗口稳定
+    items.sort((a, b) => (a.type === b.type ? FILE_NAME_COLLATOR.compare(a.name, b.name) : (a.type === 'dir' ? -1 : 1)));
+    const statCount = Math.min(items.length, FILES_STAT_LIMIT);
+    let stated = 0;
+    for (const item of items) {
+        if (item.type !== 'file' || stated >= statCount) continue;
+        stated++;
+        try {
+            const stat = await fsp.stat(item._full);
+            item.size = stat.size;
+            item.mtime = stat.mtime.toISOString();
+        } catch {
+            // stat 失败仍保留条目，只是不显示元信息
+        }
+    }
+    for (const item of items) delete item._full;
+    if (relativePath) {
+        items.unshift({ name: '..', type: 'dir', size: 0, mtime: '', path: parent });
+    }
+    return items;
 }
 
 app.get('/api/files', async (req, res) => {
     const resolved = resolveWorkspacePath(req.query.path);
-    if (!resolved) {
-        return res.json({ root: WORKSPACE_ROOT, path: '', exists: false, entries: [] });
-    }
+    const empty = extra => res.json({ root: WORKSPACE_ROOT, path: resolved ? resolved.relative : '', exists: false, entries: [], total: 0, truncated: false, nextOffset: 0, ...extra });
+    if (!resolved) return empty();
 
     try {
-        if (!(await isWithinRealRoot(resolved.target))) {
-            return res.json({ root: WORKSPACE_ROOT, path: resolved.relative, exists: false, entries: [] });
-        }
+        if (!(await isWithinRealRoot(resolved.target))) return empty();
         await fsp.access(resolved.target);
-        const entries = await listDirectory(resolved.target, resolved.relative);
+        const all = await listDirectory(resolved.target, resolved.relative);
+        // 定位场景：focus 指定文件名时，把包含它的那一页返回，避免被分页裁掉
+        const focus = typeof req.query.focus === 'string' ? req.query.focus.trim() : '';
+        let offset = Math.max(0, Number.parseInt(req.query.offset, 10) || 0);
+        const limit = Math.min(1000, Math.max(1, Number.parseInt(req.query.limit, 10) || FILES_PAGE_LIMIT));
+        if (focus) {
+            const idx = all.findIndex(e => e.name === focus);
+            if (idx >= 0) offset = Math.max(0, idx - Math.floor(limit / 2));
+        }
+        const entries = all.slice(offset, offset + limit);
+        const nextOffset = offset + entries.length;
         return res.json({
             root: WORKSPACE_ROOT,
             path: resolved.relative,
             exists: true,
-            entries
+            entries,
+            total: all.length,
+            truncated: nextOffset < all.length,
+            nextOffset
         });
     } catch {
-        return res.json({
-            root: WORKSPACE_ROOT,
-            path: resolved.relative,
-            exists: false,
-            entries: []
-        });
+        return empty();
     }
 });
 
 // 按文件名在工作区里查找文件（消息里只有文件名、没给出目录时的兜底定位）：
 // 广度优先、限制深度与扫描目录数，跳过依赖/构建等重目录；命中结果按修改时间倒序，最多返回 12 个。
+// 例外：项目笔记本 .drafts/<conv>/out/ 是脚本产物常见输出目录，允许进入，否则生成的图片/报告永远搜不到。
 const FIND_SKIP_DIRS = new Set([
-    'node_modules', '.git', '.drafts', '.svn', '.hg', 'dist', 'build', 'out', 'vendor',
+    'node_modules', '.git', '.svn', '.hg', 'dist', 'build', 'out', 'vendor',
     '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.cache', 'target', '.idea', '.vscode',
     '.pytest_cache', '.mypy_cache', '.tox', 'coverage', '.turbo'
 ]);
@@ -935,7 +965,8 @@ app.get('/api/files/find', async (req, res) => {
             if (matches.length >= MAX_MATCHES) break;
             const childRel = rel ? rel + '/' + entry.name : entry.name;
             if (entry.isDirectory()) {
-                if (depth + 1 > MAX_DEPTH || FIND_SKIP_DIRS.has(entry.name)) continue;
+                const isDraftsOut = entry.name === 'out' && (rel === '.drafts' || rel.startsWith('.drafts/'));
+                if (depth + 1 > MAX_DEPTH || (FIND_SKIP_DIRS.has(entry.name) && !isDraftsOut)) continue;
                 queue.push({ dir: path.join(dir, entry.name), rel: childRel, depth: depth + 1 });
             } else if (entry.name.toLowerCase() === lower) {
                 let mtime = '';
@@ -955,13 +986,71 @@ app.get('/api/files/find', async (req, res) => {
     res.json({ ok: true, name, matches });
 });
 
-// 目录变更监听：前端给每个已加载目录订阅一次，文件移动/新建/删除后即时刷新目录树。
-app.get('/api/files/watch', async (req, res) => {
-    const resolved = resolveWorkspacePath(req.query.path);
-    if (!resolved || !(await isWithinRealRoot(resolved.target))) {
-        return res.status(400).json({ error: 'invalid path' });
-    }
+// 目录变更监听：网关只开一条 SSE 连接，后端按订阅集合维护 fs.watch，变更按路径广播。
+// 避免 HTTP/1.1 同域 6 连接上限被多个 EventSource 占满导致文件接口一直排队。
+const fileWatchClients = new Set();
+const fileWatchers = new Map(); // relativePath -> { watcher, timer }
 
+function broadcastFileChange(relPath) {
+    const payload = `event: change\ndata: ${JSON.stringify({ path: relPath })}\n\n`;
+    for (const res of fileWatchClients) {
+        if (res.writableEnded || res.destroyed) continue;
+        try { res.write(payload); } catch { }
+    }
+}
+
+function stopAllFileWatchers() {
+    for (const entry of fileWatchers.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+        if (entry.watcher) { try { entry.watcher.close(); } catch { } }
+    }
+    fileWatchers.clear();
+}
+
+async function addFileWatcher(relPath) {
+    if (fileWatchers.has(relPath)) return;
+    const resolved = resolveWorkspacePath(relPath);
+    if (!resolved || !(await isWithinRealRoot(resolved.target))) return;
+    const entry = { watcher: null, timer: null };
+    const schedule = () => {
+        if (!fileWatchers.has(relPath)) return;
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+            entry.timer = null;
+            if (fileWatchers.has(relPath)) broadcastFileChange(relPath);
+        }, 200);
+    };
+    try {
+        entry.watcher = fs.watch(resolved.target, { persistent: false }, () => schedule());
+        entry.watcher.on('error', schedule);
+        fileWatchers.set(relPath, entry);
+    } catch {
+        // 无法监听（权限/目录已删除）时静默跳过，不影响列目录
+    }
+}
+
+function removeFileWatcher(relPath) {
+    const entry = fileWatchers.get(relPath);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    if (entry.watcher) { try { entry.watcher.close(); } catch { } }
+    fileWatchers.delete(relPath);
+}
+
+app.post('/api/files/watch', async (req, res) => {
+    const body = req.body || {};
+    for (const p of Array.isArray(body.remove) ? body.remove : []) {
+        if (typeof p === 'string') removeFileWatcher(p);
+    }
+    for (const p of Array.isArray(body.add) ? body.add : []) {
+        if (typeof p === 'string') await addFileWatcher(p);
+    }
+    res.json({ ok: true, watched: Array.from(fileWatchers.keys()) });
+});
+
+app.get('/api/files/watch', async (req, res) => {
+    // 兼容旧的单路径订阅参数
+    if (typeof req.query.path === 'string') await addFileWatcher(req.query.path);
     res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -969,57 +1058,16 @@ app.get('/api/files/watch', async (req, res) => {
         'X-Accel-Buffering': 'no'
     });
     res.write(': connected\n\n');
-
-    let watcher = null;
-    let debounceTimer = null;
-    let keepaliveTimer = null;
-    let closed = false;
-
-    const safeWrite = chunk => {
-        if (closed || res.writableEnded || res.destroyed) return false;
-        try {
-            res.write(chunk);
-            return true;
-        } catch {
-            return false;
-        }
-    };
-
-    const cleanup = () => {
-        if (closed) return;
-        closed = true;
-        if (debounceTimer) clearTimeout(debounceTimer);
-        if (keepaliveTimer) clearInterval(keepaliveTimer);
-        if (watcher) {
-            try { watcher.close(); } catch { }
-        }
-    };
-
-    const schedule = () => {
-        if (closed) return;
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-            debounceTimer = null;
-            if (closed) return;
-            const payload = JSON.stringify({ path: resolved.relative });
-            safeWrite(`event: change\ndata: ${payload}\n\n`);
-        }, 200);
-    };
-
-    try {
-        watcher = fs.watch(resolved.target, { persistent: false }, () => schedule());
-        watcher.on('error', schedule);
-    } catch {
-        safeWrite('event: error\ndata: {}\n\n');
-        cleanup();
-        if (!res.writableEnded) res.end();
-        return;
-    }
-
-    keepaliveTimer = setInterval(() => {
-        safeWrite(': keepalive\n\n');
+    fileWatchClients.add(res);
+    const keepaliveTimer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) return;
+        try { res.write(': keepalive\n\n'); } catch { }
     }, 15000);
-
+    const cleanup = () => {
+        clearInterval(keepaliveTimer);
+        fileWatchClients.delete(res);
+        if (!fileWatchClients.size) stopAllFileWatchers();
+    };
     req.on('close', cleanup);
     res.on('close', cleanup);
 });

@@ -161,10 +161,10 @@ export function initSelectionMenu() {
         if (data) showSelectionMenu(data);
     });
     if (els.chatScroll) {
-        els.chatScroll.addEventListener('scroll', closeSelectionMenu, { passive: true });
-        // 记录当前会话的滚动位置（刷新/切换后恢复）。节流写存储，避免高频 scroll 卡顿。
+        // 合并为一个 passive scroll 监听：菜单关闭时不碰 classList；位置记录只做内存赋值 + 停止后防抖落盘
         let scrollSaveTimer = null;
         els.chatScroll.addEventListener('scroll', () => {
+            if (state.selectionMenuOpen) closeSelectionMenu();
             const convId = currentViewConvId();
             if (!convId) return;
             state.scrollPositions[convId] = els.chatScroll.scrollTop;

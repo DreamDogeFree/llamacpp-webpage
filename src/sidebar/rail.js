@@ -5,6 +5,13 @@ import { els } from '../core/dom.js';
 export const RAIL_MAX_DASHES = 21;   // 可见横线数量上限（奇数，保证严格中心对称）
 export const RAIL_DASH_GAP = 12;    // 相邻横线间距（px），比之前小很多
 let cachedSummaries = [];           // renderRail 时缓存各用户消息摘要，避免滚动帧重复 querySelector + 读 textContent
+// 几何缓存：纯滚动时消息相对内容的位置不变，只有布局变化（消息尺寸变化/视口尺寸变化/重绘）才重测。
+let cachedUserNodes = [];
+let cachedUserTops = [];
+let railMetricsDirty = true;
+let lastMarkersSig = '';
+let msgResizeObserver = null;
+let scheduleRailUpdate = null;
 
 // 展开/收起动画：竖列横条与面板行内横条是「同一个东西」，
 // 用 Web Animations API 让竖列横条本身飞向（或飞回）面板中对应行的位置。
@@ -385,12 +392,46 @@ export function userMessageSummary(node) {
     return fallback || '（空消息）';
 }
 
+function rebindMsgObservers(nodes) {
+    if (typeof ResizeObserver === 'undefined') return;
+    if (!msgResizeObserver) {
+        msgResizeObserver = new ResizeObserver(() => {
+            railMetricsDirty = true;
+            if (scheduleRailUpdate) scheduleRailUpdate();
+        });
+    }
+    msgResizeObserver.disconnect();
+    // 观测所有 .msg（用户气泡上方助手气泡的高度变化同样会改变用户气泡的位置）
+    if (els.chatScroll) {
+        for (const item of els.chatScroll.querySelectorAll('.msg')) msgResizeObserver.observe(item);
+    }
+}
+
+function refreshRailGeometry() {
+    cachedUserNodes = els.chatScroll ? userMessageNodes() : [];
+    const count = cachedUserNodes.length;
+    cachedUserTops = new Array(count);
+    if (count && els.chatScroll) {
+        const chatTop = els.chatScroll.getBoundingClientRect().top;
+        const topNow = els.chatScroll.scrollTop;
+        for (let i = 0; i < count; i++) {
+            cachedUserTops[i] = cachedUserNodes[i].getBoundingClientRect().top - chatTop + topNow;
+        }
+    }
+    railMetricsDirty = false;
+}
+
 export function renderRail() {
     resetRailState();
     if (!els.msgRail || !els.msgRailDashes || !els.msgRailList) return;
     const nodes = userMessageNodes();
     if (!nodes.length) {
         cachedSummaries = [];
+        cachedUserNodes = [];
+        cachedUserTops = [];
+        railMetricsDirty = true;
+        lastMarkersSig = '';
+        if (msgResizeObserver) msgResizeObserver.disconnect();
         els.msgRail.classList.add('hidden');
         return;
     }
@@ -440,53 +481,63 @@ export function renderRail() {
         });
         els.msgRailList.appendChild(item);
     });
+    railMetricsDirty = true;
+    lastMarkersSig = '';
+    rebindMsgObservers(nodes);
     updateRailMarkers();
 }
 
 export function updateRailMarkers() {
-    if (!els.msgRail || els.msgRail.classList.contains('hidden')) return;
-    const nodes = userMessageNodes();
-    if (!nodes.length) return;
-    const dashes = els.msgRailDashes.children;
-    const items = els.msgRailList.children;
+    if (!els.msgRail || els.msgRail.classList.contains('hidden') || !els.chatScroll) return;
+    if (railMetricsDirty) refreshRailGeometry();
+    const nodes = cachedUserNodes;
+    const tops = cachedUserTops;
+    if (!nodes.length || !tops.length) return;
 
-    // 当前项：取落在视口上半部分的最后一条；
-    // 但滚到最顶/最底时强制钳制到第一条/最后一条，否则首尾两条永远亮不起来。
+    // 当前项：取落在视口上半部分的最后一条（与旧线性扫描「最后一个 top <= threshold」语义一致）；
+    // 用二分查找把每帧 O(N) 次位置读取降为 O(log N)。
     const scroll = els.chatScroll;
+    const st = scroll.scrollTop;
+    const ch = scroll.clientHeight;
     let active = 0;
-    if (scroll.scrollTop <= 2) {
+    if (st <= 2) {
         active = 0;
-    } else if (scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 2) {
+    } else if (st + ch >= scroll.scrollHeight - 2) {
         active = nodes.length - 1;
     } else {
-        const threshold = scroll.scrollTop + scroll.clientHeight * 0.5;
-        for (let i = 0; i < nodes.length; i++) {
-            if (userMessageTop(nodes[i]) <= threshold) active = i;
+        const threshold = st + ch * 0.5;
+        let lo = 0, hi = tops.length - 1, found = -1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (tops[mid] <= threshold) { found = mid; lo = mid + 1; }
+            else hi = mid - 1;
         }
+        active = found >= 0 ? found : 0;
     }
 
-    // 超出上限时，以当前项为中心取一个滑动窗口；
-    // 无论窗口怎么滑，横线始终按消息顺序自上而下排列，整组关于中轴对称。
+    const dashes = els.msgRailDashes.children;
+    const items = els.msgRailList.children;
     const dashCount = dashes.length;
     const overflowing = nodes.length > dashCount;
     const start = overflowing
         ? Math.max(0, Math.min(nodes.length - dashCount, active - Math.floor(dashCount / 2)))
         : 0;
-    // 端点渐变：只在该方向上还有被窗口折叠的消息时才出现（最新一端没有更多消息，不渐变）
     const fadeTop = overflowing && start > 0;
     const fadeBottom = overflowing && start + dashCount < nodes.length;
-    const railH = els.msgRail.clientHeight || els.chatScroll.clientHeight;
-    const center = railH / 2;
-    // 整组横线的中点（奇数时正好落在中心的一根上）
-    const groupMid = (dashCount - 1) / 2;
+    const railH = els.msgRail.clientHeight || ch;
+    const sig = active + '|' + start + '|' + fadeTop + '|' + fadeBottom + '|' + dashCount + '|' + railH + '|' + items.length;
+    // 同一高亮项、同一滑动窗口且尺寸未变时，不碰任何 DOM 属性或 class
+    if (sig === lastMarkersSig) return;
+    lastMarkersSig = sig;
 
+    const center = railH / 2;
+    const groupMid = (dashCount - 1) / 2;
     for (let k = 0; k < dashCount; k++) {
         const index = start + k;
         const node = nodes[index];
         const dash = dashes[k];
         if (!node || !dash) continue;
         const text = cachedSummaries[index] != null ? cachedSummaries[index] : userMessageSummary(node);
-        // k 自上而下递增：第 1 条在最上，最后一条在最下；整组以中线为对称轴
         const topVal = (center + (k - groupMid) * RAIL_DASH_GAP) + 'px';
         if (dash.style.top !== topVal) dash.style.top = topVal;
         const idxStr = String(index);
@@ -530,19 +581,23 @@ export function initMessageRail() {
     if (!els.msgRail || !els.chatScroll) return;
     let ticking = false;
     const schedule = () => {
-        if (ticking) return;
+        if (ticking || els.msgRail.classList.contains('hidden')) return;
         ticking = true;
         requestAnimationFrame(() => {
             ticking = false;
             updateRailMarkers();
         });
     };
+    scheduleRailUpdate = schedule;
     els.chatScroll.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
     if (window.ResizeObserver) {
-        // 保存引用：重复初始化时先断开旧的，避免观察器泄漏
+        // 视口尺寸变化时标记几何失效（宽度变化会引起消息换行重排）
         if (railResizeObserver) railResizeObserver.disconnect();
-        railResizeObserver = new ResizeObserver(schedule);
+        railResizeObserver = new ResizeObserver(() => {
+            railMetricsDirty = true;
+            schedule();
+        });
         railResizeObserver.observe(els.chatScroll);
     }
     // 展开/收起交互只绑定一次

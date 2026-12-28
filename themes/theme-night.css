@@ -31,6 +31,11 @@ html[data-theme="night"] {
 
   --menu-bg: #1A1E2A;
   --input-bg: #11141D;
+  /* 代码块：半透明冷蓝玻璃，比实心输入框更亮、更透，透出底层背景 */
+  --code-block-bg: rgba(130, 150, 200, .10);
+  --code-block-border: rgba(255, 255, 255, .13);
+  --code-block-blur: blur(14px) saturate(1.15);
+  --code-block-shadow: inset 0 1px 0 rgba(255, 255, 255, .06);
   --option-bg: #151822;
   --gutter-bg: #12151F;
 

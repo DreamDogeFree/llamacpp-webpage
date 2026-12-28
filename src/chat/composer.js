@@ -137,7 +137,8 @@ function showWaitingIndicator(nodes) {
 export async function runCompletion({ conv, assistantMessage, payloadMessages, targetIndex, followBottom }) {
     const convId = conv.id;
     const controller = new AbortController();
-    const toolParser = createToolLogParser(convId);
+    // 带上助手消息 id：工具日志按「消息 + 轮次」分组，边栏才能和主界面标签一一对应
+    const toolParser = createToolLogParser(convId, assistantMessage.id || null);
     const thinkSplitter = createThinkSplitter();
     const task = {
         convId,

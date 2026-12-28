@@ -9,7 +9,7 @@ import { closeMenusExcept, registerMenu } from '../core/menus.js';
 import { isConvGenerating, saveConversations, saveFolders, saveToolLogs, saveTrash, saveUiState, state } from '../core/store.js';
 import { formatFileSize, formatFileTime, relativeTime } from '../core/utils.js';
 import { showToast } from '../features/soft-reload.js';
-import { toggleFileFolder, unsubscribeAllFileDirs } from './files.js';
+import { loadFileDir, toggleFileFolder, unsubscribeAllFileDirs } from './files.js';
 import { createFileIconElement } from './file-icons.js';
 import { openFilePreview } from './preview.js';
 
@@ -547,105 +547,219 @@ function flushOverflowTitles() {
     });
 }
 
-export function renderFileLevel(dirPath, depth, query) {
+/* ===== 文件模式：扁平行列表 + 按需虚拟滚动 =====
+ * 小树（<= 200 行）保留原来的全量 DOM 行为；大目录才启用固定行高虚拟滚动，
+ * 只创建可视区 ± overscan 的行，避免几千上万个 DOM 节点卡死主线程。
+ */
+export const FILE_TREE_ROW_H = 32; // 与 CSS --ftree-row-h 一致
+const FILE_TREE_VIRTUAL_THRESHOLD = 200;
+const FILE_TREE_OVERSCAN = 12;
+let flatFileRows = [];
+let virtualSpacer = null;
+let virtualSliceFrame = 0;
+
+export function getFlatFileRows() {
+    return flatFileRows;
+}
+
+function flattenFileRows(dirPath, depth, query, out) {
     const dir = state.fileTree.get(dirPath);
-    if (!dir || dir.status !== 'loaded') return;
-
+    if (!dir || dir.status !== 'loaded') return out;
     const entries = dir.entries.filter(entry => fileEntryMatches(entry, query));
-    if (query && depth > 0 && !entries.length) return;
-
+    if (query && depth > 0 && !entries.length) return out;
     for (const entry of entries) {
         const isDir = entry.type === 'dir';
-        // 文件行用 div[role=button]：内部要放真正的文件操作三点按钮，避免 button 嵌套 button
-        const row = document.createElement(isDir ? 'button' : 'div');
-        if (isDir) {
-            row.type = 'button';
-            row.setAttribute('aria-expanded', 'false');
-        } else {
-            row.setAttribute('role', 'button');
-            row.tabIndex = 0;
-        }
-
         const isExpanded = isDir && state.expandedFiles.has(entry.path);
         const forceExpanded = isDir && !!query && fileDirHasMatchingChild(entry.path, query);
         const showChildren = isExpanded || forceExpanded;
         const visualExpanded = isDir && (query ? (forceExpanded || isExpanded) : isExpanded);
-
-        row.className = 'ftree-row ' + (isDir ? 'ftree-folder' : 'ftree-file')
-            + (visualExpanded ? ' expanded' : '')
-            + (depth > 0 ? ' guided' : '');
-        row.dataset.path = entry.path;
-        row.title = entry.name;
-        row.style.paddingLeft = (10 + depth * 14) + 'px';
-        if (depth > 0) row.style.setProperty('--guide', (17 + (depth - 1) * 14) + 'px');
-
-        const chevron = document.createElement('span');
-        chevron.className = 'ftree-chevron';
-        if (isDir) {
-            chevron.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>';
-        } else {
-            // 文件行在折叠箭头同一位置放三点按钮（悬停显示），点击弹出文件操作菜单
-            const more = document.createElement('button');
-            more.type = 'button';
-            more.className = 'ftree-more';
-            more.title = '文件操作';
-            more.setAttribute('aria-label', '文件操作');
-            more.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>';
-            more.addEventListener('click', event => {
-                event.preventDefault();
-                event.stopPropagation();
-                openRowMenu({ type: 'file', path: entry.path }, more);
-            });
-            chevron.appendChild(more);
-        }
-        row.appendChild(chevron);
-
-        // 文件图标按名称 / 后缀 / 文件夹名映射到当前风格的图标；文件夹展开时换成打开态
-        row.appendChild(createFileIconElement(entry.name, isDir, visualExpanded));
-
-        const name = document.createElement('span');
-        name.className = 'ftree-name';
-        name.textContent = entry.name;
-        row.appendChild(name);
-
-        if (!isDir) {
-            const meta = document.createElement('span');
-            meta.className = 'ftree-meta';
-            meta.textContent = [formatFileSize(entry.size), formatFileTime(entry.mtime)].filter(Boolean).join(' · ');
-            row.appendChild(meta);
-        }
-
-        if (isDir) {
-            row.setAttribute('aria-expanded', visualExpanded ? 'true' : 'false');
-            row.addEventListener('click', () => toggleFileFolder(entry.path));
-        } else {
-            if (state.previewOpen && state.previewPath === entry.path) row.classList.add('active');
-            if (state.treeHighlightPath && state.treeHighlightPath === entry.path) row.classList.add('path-highlight');
-            row.addEventListener('click', () => openFilePreview(entry));
-            row.addEventListener('keydown', event => {
-                if (event.target !== row) return;
-                if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    openFilePreview(entry);
-                }
-            });
-        }
-        els.workspaceTree.appendChild(row);
-        applyNameOverflowTitle(name, entry.name);
-
+        out.push({ kind: 'row', path: entry.path, entry, isDir, depth, isExpanded, forceExpanded, showChildren, visualExpanded });
         if (!showChildren) continue;
-
         const childDir = state.fileTree.get(entry.path);
-        if (!childDir || childDir.status === 'loading') {
-            appendTreePlaceholder('正在读取…', depth + 1);
-        } else if (childDir.status === 'error') {
-            appendTreePlaceholder('无法读取该目录', depth + 1);
-        } else if (!childDir.entries.length) {
-            if (!query) appendTreePlaceholder('空文件夹', depth + 1);
+        if (!childDir || childDir.status === 'loading') out.push({ kind: 'placeholder', text: '正在读取…', depth: depth + 1 });
+        else if (childDir.status === 'error') out.push({ kind: 'placeholder', text: '无法读取该目录', depth: depth + 1 });
+        else if (!childDir.entries.length) {
+            if (!query) out.push({ kind: 'placeholder', text: '空文件夹', depth: depth + 1 });
         } else {
-            renderFileLevel(entry.path, depth + 1, query);
+            flattenFileRows(entry.path, depth + 1, query, out);
         }
     }
+    if (!query && dir.truncated) {
+        out.push({ kind: 'more', path: dirPath, dirPath, depth, remaining: Math.max(0, (dir.total || dir.entries.length) - dir.entries.length) });
+    }
+    return out;
+}
+
+function createPlaceholderNode(text, depth) {
+    const el = document.createElement('div');
+    el.className = 'ftree-placeholder';
+    el.style.paddingLeft = (10 + depth * 14) + 'px';
+    el.textContent = text;
+    return el;
+}
+
+function createFileRowNode(item) {
+    if (item.kind === 'placeholder') return createPlaceholderNode(item.text, item.depth);
+    if (item.kind === 'more') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ftree-more-rows';
+        btn.style.paddingLeft = (10 + item.depth * 14) + 'px';
+        btn.textContent = `显示更多（还有 ${item.remaining} 项）`;
+        btn.addEventListener('click', () => loadFileDir(item.dirPath, { append: true }));
+        return btn;
+    }
+    const { entry, isDir, depth, visualExpanded } = item;
+    // 文件行用 div[role=button]：内部要放真正的文件操作三点按钮，避免 button 嵌套 button
+    const row = document.createElement(isDir ? 'button' : 'div');
+    if (isDir) {
+        row.type = 'button';
+        row.setAttribute('aria-expanded', 'false');
+    } else {
+        row.setAttribute('role', 'button');
+        row.tabIndex = 0;
+    }
+
+    row.className = 'ftree-row ' + (isDir ? 'ftree-folder' : 'ftree-file')
+        + (visualExpanded ? ' expanded' : '')
+        + (depth > 0 ? ' guided' : '');
+    row.dataset.path = entry.path;
+    row.title = entry.name;
+    row.style.paddingLeft = (10 + depth * 14) + 'px';
+    if (depth > 0) row.style.setProperty('--guide', (17 + (depth - 1) * 14) + 'px');
+
+    const chevron = document.createElement('span');
+    chevron.className = 'ftree-chevron';
+    if (isDir) {
+        chevron.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>';
+    } else {
+        // 文件行在折叠箭头同一位置放三点按钮（悬停显示），点击弹出文件操作菜单
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'ftree-more';
+        more.title = '文件操作';
+        more.setAttribute('aria-label', '文件操作');
+        more.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>';
+        more.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            openRowMenu({ type: 'file', path: entry.path }, more);
+        });
+        chevron.appendChild(more);
+    }
+    row.appendChild(chevron);
+
+    // 文件图标按名称 / 后缀 / 文件夹名映射到当前风格的图标；文件夹展开时换成打开态
+    row.appendChild(createFileIconElement(entry.name, isDir, visualExpanded));
+
+    const name = document.createElement('span');
+    name.className = 'ftree-name';
+    name.textContent = entry.name;
+    row.appendChild(name);
+
+    if (!isDir) {
+        const meta = document.createElement('span');
+        meta.className = 'ftree-meta';
+        meta.textContent = [formatFileSize(entry.size), formatFileTime(entry.mtime)].filter(Boolean).join(' · ');
+        row.appendChild(meta);
+    }
+
+    if (isDir) {
+        row.setAttribute('aria-expanded', visualExpanded ? 'true' : 'false');
+        row.addEventListener('click', () => toggleFileFolder(entry.path));
+    } else {
+        if (state.previewOpen && state.previewPath === entry.path) row.classList.add('active');
+        if (state.treeHighlightPath && state.treeHighlightPath === entry.path) row.classList.add('path-highlight');
+        row.addEventListener('click', () => openFilePreview(entry));
+        row.addEventListener('keydown', event => {
+            if (event.target !== row) return;
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                openFilePreview(entry);
+            }
+        });
+    }
+    applyNameOverflowTitle(name, entry.name);
+    return row;
+}
+
+export function renderVirtualSlice() {
+    virtualSliceFrame = 0;
+    if (!virtualSpacer || !els.workspaceTree.classList.contains('virtualized')) return;
+    const rows = flatFileRows;
+    const viewTop = els.workspaceTree.scrollTop;
+    const viewH = els.workspaceTree.clientHeight || 600;
+    const start = Math.max(0, Math.floor(viewTop / FILE_TREE_ROW_H) - FILE_TREE_OVERSCAN);
+    const end = Math.min(rows.length, Math.ceil((viewTop + viewH) / FILE_TREE_ROW_H) + FILE_TREE_OVERSCAN);
+    overflowQueue = [];
+    try {
+        const frag = document.createDocumentFragment();
+        for (let i = start; i < end; i++) {
+            const node = createFileRowNode(rows[i]);
+            node.style.position = 'absolute';
+            node.style.top = (i * FILE_TREE_ROW_H) + 'px';
+            node.style.left = '0';
+            node.style.right = '0';
+            frag.appendChild(node);
+        }
+        virtualSpacer.replaceChildren(frag);
+    } finally {
+        flushOverflowTitles();
+    }
+}
+
+function scheduleVirtualSlice() {
+    if (!virtualSpacer || virtualSliceFrame) return;
+    virtualSliceFrame = requestAnimationFrame(renderVirtualSlice);
+}
+
+function renderFilesMode(query) {
+    const prevScroll = els.workspaceTree.scrollTop;
+    const prevAnchor = flatFileRows[Math.floor(prevScroll / FILE_TREE_ROW_H)]?.path || '';
+    const root = state.fileTree.get('');
+    virtualSpacer = null;
+    flatFileRows = [];
+    els.workspaceTree.classList.remove('virtualized');
+    els.workspaceTree.classList.add('is-files');
+    els.workspaceTree.innerHTML = '';
+    if (!root || root.status === 'loading') {
+        appendTreePlaceholder('正在读取目录…', 0);
+        return;
+    }
+    if (root.status === 'error') {
+        appendTreePlaceholder('无法读取目录：未连接到文件接口', 0);
+        return;
+    }
+    if (root.missing) {
+        appendTreePlaceholder('工作区不存在或为空', 0);
+        return;
+    }
+    flatFileRows = flattenFileRows('', 0, query, []);
+    if (!flatFileRows.length) {
+        appendTreePlaceholder(query ? '没有匹配项' : '工作区不存在或为空', 0);
+        return;
+    }
+    if (flatFileRows.length <= FILE_TREE_VIRTUAL_THRESHOLD) {
+        overflowQueue = [];
+        try {
+            for (const item of flatFileRows) els.workspaceTree.appendChild(createFileRowNode(item));
+        } finally {
+            flushOverflowTitles();
+        }
+        els.workspaceTree.scrollTop = prevScroll;
+        return;
+    }
+    // 大目录：固定行高虚拟滚动，并保持原顶部可见行不跳动
+    els.workspaceTree.classList.add('virtualized');
+    virtualSpacer = document.createElement('div');
+    virtualSpacer.className = 'ftree-spacer';
+    virtualSpacer.style.height = (flatFileRows.length * FILE_TREE_ROW_H) + 'px';
+    els.workspaceTree.appendChild(virtualSpacer);
+    const newIdx = prevAnchor ? flatFileRows.findIndex(r => r.path === prevAnchor) : -1;
+    els.workspaceTree.scrollTop = newIdx >= 0
+        ? Math.max(0, newIdx * FILE_TREE_ROW_H - (prevScroll % FILE_TREE_ROW_H))
+        : prevScroll;
+    renderVirtualSlice();
 }
 
 export function renderWorkspaceTree() {
@@ -658,7 +772,6 @@ export function renderWorkspaceTree() {
 }
 
 function buildWorkspaceTree() {
-    els.workspaceTree.innerHTML = '';
     const query = state.workspaceSearchOpen && els.workspaceSearchInput
         ? els.workspaceSearchInput.value.trim().toLowerCase()
         : '';
@@ -670,25 +783,13 @@ function buildWorkspaceTree() {
     els.workspaceFilesBtn.classList.toggle('active', inFilesMode);
 
     if (inFilesMode) {
-        const root = state.fileTree.get('');
-        if (!root || root.status === 'loading') {
-            appendTreePlaceholder('正在读取目录…', 0);
-            return;
-        }
-        if (root.status === 'error') {
-            appendTreePlaceholder('无法读取目录：未连接到文件接口', 0);
-            return;
-        }
-        if (root.missing) {
-            appendTreePlaceholder('工作区不存在或为空', 0);
-            return;
-        }
-        renderFileLevel('', 0, query);
-        if (!els.workspaceTree.childElementCount) {
-            appendTreePlaceholder(query ? '没有匹配项' : '工作区不存在或为空', 0);
-        }
+        renderFilesMode(query);
         return;
     }
+
+    els.workspaceTree.classList.remove('virtualized', 'is-files');
+    virtualSpacer = null;
+    els.workspaceTree.innerHTML = '';
 
     if (state.viewMode === 'timeline') {
         const convs = conversationsForFolder('all', query, true);
@@ -925,4 +1026,13 @@ export function commitNewFolder() {
 }
 
 // 供其它模块触发工作区树重绘（避免直接 import 本模块形成循环依赖）
-on('workspace:render', renderWorkspaceTree);
+// rAF 合并同一帧内的多次 emit：批量目录加载 / 文件变更不再触发 N 次整树重建
+let renderFrame = 0;
+on('workspace:render', () => {
+    if (renderFrame) return;
+    renderFrame = requestAnimationFrame(() => {
+        renderFrame = 0;
+        renderWorkspaceTree();
+    });
+});
+els.workspaceTree.addEventListener('scroll', scheduleVirtualSlice, { passive: true });
